@@ -4,9 +4,30 @@ local libnet = require "libnet"
 -- SMTP超时配置(毫秒)
 local SMTP_TIMEOUT = 10000
 local SMTP_CONNECT_TIMEOUT = 15000
+-- 调用方等待上限: 连接 15s + 问候/9 条命令各 10s + 收尾余量, 必须覆盖 smtpSendInternal 的最坏耗时,
+-- 否则调用方提前返回 false 时后台仍可能把邮件发出去, 导致重试/兜底重复发送
+local SMTP_TOTAL_TIMEOUT = 130000
 
 -- 任务名自增序号 (os.time 秒级会撞名: 同秒并发两封邮件会导致 socket/libnet 冲突)
 local smtp_seq = 0
+
+--- 判断缓冲区中是否已有完整 SMTP 响应
+-- SMTP 多行响应的中间行以 "250-" 形式续行, 最后一行为 "250 "; 只看到第一个 \n
+-- 就返回会把 EHLO 多行响应的剩余部分留给下一步, 导致后续命令读到错误响应
+local function hasCompleteResponse(buffer)
+    local pos = 1
+    while true do
+        local nl = buffer:find("\n", pos, true)
+        if not nl then
+            return false
+        end
+        local line = buffer:sub(pos, nl - 1):gsub("\r$", "")
+        if #line < 4 or line:sub(4, 4) ~= "-" then
+            return true
+        end
+        pos = nl + 1
+    end
+end
 
 --- 从socket读取SMTP响应
 -- 注意新版固件 socket.read 返回 (ok, data) 两个值, 只接第一个会得到布尔值;
@@ -30,8 +51,8 @@ local function readResponse(netc, taskName, timeout)
         local read_ok, data = socket.read(netc, 1500)
         if read_ok and type(data) == "string" and data ~= "" then
             buffer = buffer .. data
-            -- 凑齐一整行(以换行结尾)再返回, 防止响应分片
-            if buffer:find("\n") then
+            -- 凑齐一整条响应(多行响应的最后一行)再返回, 防止响应分片
+            if hasCompleteResponse(buffer) then
                 return buffer
             end
         end
@@ -45,11 +66,12 @@ end
 -- @param taskName 任务名称
 -- @param cmd SMTP命令
 -- @param timeout 超时时间(毫秒)
+-- @param sensitive 是否敏感内容 (用户名/密码 base64), 日志中隐藏
 -- @return 响应字符串 or nil
-local function sendCommand(netc, taskName, cmd, timeout)
+local function sendCommand(netc, taskName, cmd, timeout, sensitive)
     timeout = timeout or SMTP_TIMEOUT
     local show = (cmd or ""):gsub("\r\n$", "")
-    log.debug("util_smtp", "发送:", show)
+    log.debug("util_smtp", "发送:", sensitive and "[已隐藏]" or show)
     if not libnet.tx(taskName, timeout, netc, cmd) then
         log.error("util_smtp", "命令发送失败")
         return nil
@@ -68,6 +90,20 @@ local function checkCode(resp, expected)
     return tonumber(code) == expected
 end
 
+--- base64 每行最多 76 字符 (RFC 2045), 部分邮件服务器会拒绝超长行
+local function wrapBase64(s)
+    local out = {}
+    for i = 1, #s, 76 do
+        out[#out + 1] = s:sub(i, i + 75)
+    end
+    return table.concat(out, "\r\n")
+end
+
+--- 去除邮件头中的换行, 防止配置值造成头部注入
+local function headerSafe(s)
+    return (tostring(s or ""):gsub("[\r\n]", " "))
+end
+
 --- 构建邮件内容(含邮件头)
 -- @param from 发件人
 -- @param to 收件人
@@ -78,13 +114,14 @@ local function buildEmail(from, to, subject, body)
     local b64_subject = crypto.base64_encode(subject) or ""
     local b64_body = crypto.base64_encode(body) or ""
     return table.concat({
-        "From: <" .. from .. ">",
-        "To: <" .. to .. ">",
+        "From: <" .. headerSafe(from) .. ">",
+        "To: <" .. headerSafe(to) .. ">",
         "Subject: =?UTF-8?B?" .. b64_subject .. "?=",
+        "MIME-Version: 1.0",
         "Content-Type: text/plain; charset=utf-8",
         "Content-Transfer-Encoding: base64",
         "",
-        b64_body,
+        wrapBase64(b64_body),
     }, "\r\n")
 end
 
@@ -127,6 +164,11 @@ local function smtpSendInternal(rule, msg, taskName)
     -- 配置SSL (参数: netc, 本地端口, 是否UDP, 是否TLS; 显式传 false 防 nil 参数错位)
     local cfg_ok = socket.config(netc, nil, false, ssl)
     log.info("util_smtp", "socket.config", cfg_ok)
+    if not cfg_ok then
+        log.error("util_smtp", "socket.config 失败", "SSL", ssl)
+        closeSocket(netc)
+        return false
+    end
 
     -- 连接服务器
     if not libnet.connect(taskName, SMTP_CONNECT_TIMEOUT, netc, rule.smtp_server, port) then
@@ -136,8 +178,8 @@ local function smtpSendInternal(rule, msg, taskName)
     end
 
     -- SMTP协议步骤封装
-    local function step(cmd, expected, err_msg)
-        local resp = sendCommand(netc, taskName, cmd)
+    local function step(cmd, expected, err_msg, sensitive)
+        local resp = sendCommand(netc, taskName, cmd, nil, sensitive)
         if not checkCode(resp, expected) then
             log.error("util_smtp", err_msg, resp)
             socket.tx(netc, "QUIT\r\n")
@@ -164,23 +206,25 @@ local function smtpSendInternal(rule, msg, taskName)
 
     -- 4. 用户名
     local user_b64 = crypto.base64_encode(rule.smtp_username) or ""
-    if not step(user_b64 .. "\r\n", 334, "用户名验证失败") then return false end
+    if not step(user_b64 .. "\r\n", 334, "用户名验证失败", true) then return false end
 
     -- 5. 密码
     local pass_b64 = crypto.base64_encode(rule.smtp_password) or ""
-    if not step(pass_b64 .. "\r\n", 235, "密码验证失败") then return false end
+    if not step(pass_b64 .. "\r\n", 235, "密码验证失败", true) then return false end
 
-    -- 6. MAIL FROM
-    if not step("MAIL FROM:<" .. rule.email_from .. ">\r\n", 250, "MAIL FROM失败") then return false end
+    -- 6. MAIL FROM (信封地址同样去换行, 防止 SMTP 命令注入)
+    local from_addr = headerSafe(rule.email_from)
+    local to_addr = headerSafe(rule.email_to)
+    if not step("MAIL FROM:<" .. from_addr .. ">\r\n", 250, "MAIL FROM失败") then return false end
 
     -- 7. RCPT TO
-    if not step("RCPT TO:<" .. rule.email_to .. ">\r\n", 250, "RCPT TO失败") then return false end
+    if not step("RCPT TO:<" .. to_addr .. ">\r\n", 250, "RCPT TO失败") then return false end
 
     -- 8. DATA
     if not step("DATA\r\n", 354, "DATA失败") then return false end
 
     -- 9. 邮件内容 + 结束标记
-    local email = buildEmail(rule.email_from, rule.email_to, "短信转发通知", msg)
+    local email = buildEmail(from_addr, to_addr, "短信转发通知", msg)
     if not step(email .. "\r\n.\r\n", 250, "邮件发送失败") then return false end
 
     log.info("util_smtp", "邮件发送成功", rule.email_to)
@@ -207,7 +251,7 @@ function util_smtp.send(rule, msg)
     local taskName = "smtp_" .. smtp_seq
     local event = "SMTP_DONE_" .. taskName
 
-    sysplus.taskInitEx(function()
+    local task = sysplus.taskInitEx(function()
         local ok, res = pcall(smtpSendInternal, rule, msg, taskName)
         if not ok then
             log.error("util_smtp", "发送协程异常", res)
@@ -218,9 +262,13 @@ function util_smtp.send(rule, msg)
         -- 非目标消息(非 socket.EVENT 的事件), 忽略即可, 继续等待
         log.debug("util_smtp", "非目标消息, 忽略", type(_msg))
     end)
+    if not task then
+        log.error("util_smtp", "创建发送协程失败")
+        return false
+    end
 
-    -- 调用方在哪个协程都行, sys.waitUntil 普通协程可用; 90 秒兜底防挂死
-    local _, result = sys.waitUntil(event, 90000)
+    -- 调用方在哪个协程都行, sys.waitUntil 普通协程可用; 用总超时兜底防挂死
+    local _, result = sys.waitUntil(event, SMTP_TOTAL_TIMEOUT)
     return result == true
 end
 

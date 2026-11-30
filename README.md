@@ -4,7 +4,7 @@
 
 **基于 LuatOS 的 Air780EHV 智能短信转发器 —— 短信一到，送达你的每个聊天软件**
 
-![version](https://img.shields.io/badge/Version-1.3.0-blue)
+![version](https://img.shields.io/badge/Version-1.6.0-blue)
 ![chip](https://img.shields.io/badge/Chip-Air780EHV-green)
 ![platform](https://img.shields.io/badge/Platform-LuatOS%20·%20Lua-orange)
 ![channel](https://img.shields.io/badge/Channel-6%20种-purple)
@@ -21,7 +21,7 @@
 
 验证码、银行动账、服务器告警……插在抽屉旧手机里的 SIM 卡，短信总是错过。本项目把 SIM 卡装进 Air780EHV 4G 模组，运行 LuatOS 固件：**收到短信后按关键词或 Lua 正则匹配规则，异步转发**到企业微信、飞书、钉钉、自定义 webhook、邮件、QQ 等渠道；还可以在 QQ 里直接和设备对话——查状态、查最近短信、远程发短信。
 
-转发失败进入备用通知队列自动重试并写入 fskv（断电可恢复）；网络异常自动开关飞行模式自救；看门狗、定时内存回收、可配置定时重启，专为长期无人值守设计。
+转发失败进入备用通知队列自动重试并写入 fskv（需配置第 5 节备用渠道，断电可恢复）；网络异常自动开关飞行模式自救；看门狗、定时内存回收、可配置定时重启，专为长期无人值守设计。
 
 ## 功能特性
 
@@ -30,10 +30,10 @@
 | 🎯 智能匹配 | `keyword` 关键词（不区分大小写）或 `regular` Lua 正则，二选一；一条短信可命中多条规则同时转发 |
 | 📤 多渠道转发 | 企业微信 / 飞书 / 钉钉（支持加签）/ 自定义 POST / SMTP 邮件 / QQ 主动推送 |
 | 💬 Qbot 交互 | 设备直连（无需服务器），QQ 单聊或群 @ 下发指令，被动回复不受频控限制 |
-| 📊 设备信息附加 | 信号强度（RSRP/CSQ）、运营商、基站定位链接、开机时长自动附加到通知内容 |
-| 🛡️ 容错机制 | 转发失败备用通知队列 + fskv 断电恢复；连续失败自动开关飞行模式恢复网络；供电电压监控低电告警 |
+| 📊 设备信息附加 | 信号强度（RSRP/CSQ）、运营商、开机自动定位（可配置周期刷新）链接、开机时长自动附加到通知内容 |
+| 🛡️ 容错机制 | 转发失败自动进入备用通知队列并写入 fskv（断电可恢复，需配置第 5 节至少一个备用渠道）；连续失败自动开关飞行模式恢复网络；供电电压监控低电告警 |
 | ⚡ 无人值守 | 硬看门狗（9s 超时）、定时内存回收、定时重启（默认 72h，重启前检查活跃任务） |
-| 📟 多种控制入口 | 短信控制指令、QQ 指令、电源键短按/双击/长按快捷操作 |
+| 📟 多种控制入口 | 短信控制指令、QQ 指令、电源键短按/双击/长按快捷操作（电源键功能视平台，Air780EHV 不可用） |
 
 ## 硬件要求
 
@@ -61,8 +61,9 @@ FORWARD_RULES = {
 }
 ```
 
-3. **烧录**：Luatools 直接选择 `script` 文件夹导入全部脚本，固件选择 `LuatOS-SoC_V2050_Air780EHV_101.soc` 下载；下载失败请先**关闭电脑蓝牙**（蓝牙虚拟串口会干扰 Luatools 下载）；
+3. **烧录**：Luatools 直接选择 `script` 文件夹导入全部脚本；固件优先选择仓库内 [`firmware/LuatOS-SoC_V2050_Air780EHV_101.soc`](firmware/LuatOS-SoC_V2050_Air780EHV_101.soc)（发布包内同样附带），也可使用外部同版本固件。下载失败请先**关闭电脑蓝牙**（蓝牙虚拟串口会干扰 Luatools 下载）；
 4. **验证**：向设备发送一条短信，目标渠道应收到消息；串口日志出现 `匹配到规则` 与 `转发成功` 即成功。
+5. **完整验收**：按 [`docs/验收清单.md`](docs/验收清单.md) 逐项检查转发、兜底、定位、Qbot、日志脱敏与无人值守能力。发布包内容与自检结果见 [`docs/发布说明.md`](docs/发布说明.md)。
 
 ## 转发渠道
 
@@ -73,7 +74,7 @@ FORWARD_RULES = {
 | 企业微信 | `wecom` | `webhook` |
 | 飞书 | `feishu` | `webhook`，可选 `secret` 签名 |
 | 钉钉 | `dingding` | `webhook`，可选 `secret` 加签 |
-| 自定义 POST | `custom_post` | `webhook`、`content_type`、`post_body`（`{msg}` 占位符会被替换为消息内容） |
+| 自定义 POST | `custom_post` | `webhook`、`content_type`、`post_body`（`{msg}` 占位符会被替换为消息内容；`content_type` 含 `json` 时发 JSON，否则发表单编码） |
 | 邮件 | `email` | `smtp_server`、`smtp_port`、`smtp_ssl`、`smtp_username`、`smtp_password`、`email_from`、`email_to` |
 | QQ 推送 | `qq` | `openid`（单聊）或 `group_openid`（群），需在 `config.lua` 配置 `QQBOT_APPID/SECRET` |
 
@@ -158,7 +159,7 @@ FORWARD_RULES = {
 <details>
 <summary>匹配规则与 Lua pattern 语法（点击展开）</summary>
 
-- `keyword`：部分匹配、不区分大小写，消息中包含关键词即命中；`"all"` 匹配所有消息；
+- `keyword`：字面关键词部分匹配、不区分大小写，消息中包含关键词即命中；`"all"` 匹配所有消息；`%`、`+` 等字符无需转义；与 `regular` 同时配置时以 `regular` 为准；
 - `regular`：Lua pattern 正则，**区分大小写**，适合精确场景；与 `keyword` 二选一；
 - 注意：Lua pattern **不支持 `|` 或语法**，匹配多个不同关键词请分别建规则。
 
@@ -220,6 +221,8 @@ QQBOT_ALLOW = { "你的openid" },
 
 **原生菜单**：Qbot 连接成功后自动在**单聊窗口底部注册官方菜单**（状态 / 短信 / 规则 / 更多▾），点击即把指令填入输入框发送，无需打字；`QQBOT_MENU = false` 可关闭。
 
+> ⚠️ **白名单权限提示**：`QQBOT_ALLOW` 中的账号可通过 `短信` 指令读取最近短信（含发件号码与正文），并可执行 `发短信`、`重启` 等操作。请只加入可信账号；群聊中同样按成员 openid 校验，不要把不可信成员的 openid 加入白名单。
+
 **生命周期欢迎**：用户添加机器人为好友时自动私信欢迎（含 openid 与配置方法）；机器人被拉入群时自动发送群问候（说明 @指令 与白名单要求）。欢迎额度与防刷限制共用（每 openid 3 次）。
 
 **管理端可选配置**（[q.qq.com](https://q.qq.com/) 控制台）：在「指令配置」中把常用指令登记为官方 `/` 斜杠指令（上限 24 个），输入 `/` 即可拉起官方指令面板，体验更原生。
@@ -239,8 +242,9 @@ QQBOT_ALLOW = { "你的openid" },
 
 ## 已知问题
 
-- `main.lua` 的电源键引脚表（`pin_table`）尚未收录 AIR780EHV 条目——若 `rtos.bsp()` 返回值不匹配，在 `config.lua` 的 `POWERKEY_PIN` 手动填写引脚即可（查硬件手册），无需改代码，也不影响转发主流程；
-- 备用通知为兜底通道（转发规则失败/来电时启用），需在 `config.lua` 第 5 节填入 `FEISHU_WEBHOOK` 等地址后才会生效，默认留空不启用；
+- **Air780EHV 电源键**：硬件手册中 PWRKEY 为专用开机键（PIN7），并非普通 GPIO，因此短按/双击/长按快捷操作在 Air780EHV 上不可用；`POWERKEY_PIN` 仅适用于把 PWRKEY 映射为 GPIO 的其他平台（如 EC618），请勿填写硬件手册中的 GPIO35（Air780EHV 上该脚是 LCD_CS）；
+- 备用通知为兜底通道（转发规则全部失败/无规则/来电时启用），自动挑选第一个已配置的渠道（`FEISHU_WEBHOOK` → `DINGTALK_WEBHOOK` → `WECOM_WEBHOOK` → `CUSTOM_POST_URL`），全部留空则不启用、也不会做无意义重试；
+- 定位依赖 LuatOS 基站定位服务，开机联网后自动请求一次（`PRODUCT_KEY` 已内置）；`LOCATION_INTERVAL` 仅控制后续周期刷新，设为 0 不影响开机定位；
 - **消息 URL 白名单**：若机器人在管理端启用了 URL 白名单，消息中的链接（如定位地图 `apis.map.qq.com`）需报备域名后才会显示，未报备时链接可能被客户端屏蔽；
 - Qbot 的事件权限与个人开发者沙箱限制需以你的机器人实际权限为准，鉴权失败会在串口日志体现（连续断开重连）。
 
@@ -263,7 +267,7 @@ QQBOT_ALLOW = { "你的openid" },
 SMS,13800138000,这是一条测试短信
 ```
 
-**电源键操作**（需 `pin_table` 已支持当前平台）：
+**电源键操作**（仅 EC618 等 PWRKEY 映射为 GPIO 的平台；Air780EHV 的 PWRKEY 为专用开机键，此功能不可用）：
 
 | 操作 | 动作 |
 |------|------|
@@ -292,6 +296,8 @@ SMS,13800138000,这是一条测试短信
 4. *下载/烧录失败*：**关闭电脑蓝牙**（蓝牙虚拟串口会干扰 Luatools 下载），重插 USB 或更换数据线，确认驱动正常。
 
 **调试命令**（串口 REPL 或临时脚本）：
+
+> 串口日志默认只记录短信正文长度（`LOG_SMS_CONTENT = false`），需要查看原文时在 `config.lua` 中改为 `true`；号码默认打码，非管理员短信控制提示会打印完整发件号码用于配置白名单。公开分享日志前请注意脱敏。日志级别由 `LOG_LEVEL` 控制（`DEBUG/INFO/WARN/ERROR`）。
 
 ```lua
 -- 查看网络与信号

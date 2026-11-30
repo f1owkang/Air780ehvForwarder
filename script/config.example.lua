@@ -15,11 +15,23 @@ return {
 
     -- 角色类型, 用于区分主从机, 仅当使用串口转发时才需要配置
     -- MASTER: 主机, 可主动联网; SLAVE: 从机, 不可主动联网, 通过串口发送数据
+    -- 配置值会统一转大写 (slave 等价于 SLAVE)
     ROLE = "MASTER",
 
+    -- 日志级别: DEBUG / INFO / WARN / ERROR
+    -- DEBUG 会输出网络请求等详细日志, 长期运行建议 INFO; 非法值回退 DEBUG
+    LOG_LEVEL = "DEBUG",
+
     -- 电源键引脚 (GPIO 编号)
-    -- nil = 按平台自动匹配; Air780EHV 等未收录平台可查硬件手册后填写(如 35)
+    -- nil = 按平台自动匹配; false = 显式关闭电源键快捷功能
+    -- 仅适用于把 PWRKEY 映射为普通 GPIO 的平台
+    -- 注意: Air780EHV 的 PWRKEY 是专用开机键, 不能作为 GPIO 读取, 电源键快捷键功能不可用
     POWERKEY_PIN = nil,
+
+    -- 网络状态 LED 引脚 (GPIO 编号), false = 关闭
+    -- Air780EHV 开发板默认 GPIO27; 自定义硬件请按实际原理图修改
+    -- 非数字/非 false 的值会按未配置处理 (使用默认 GPIO27)
+    NETLED_PIN = 27,
 
     -- 设备自动重启配置
     RESTART_ENABLED = true,                    -- 是否启用自动重启
@@ -28,11 +40,12 @@ return {
     -- 定时查询流量间隔, 单位毫秒, 设置为 0 关闭
     QUERY_TRAFFIC_INTERVAL = 0,
 
-    -- 定时基站定位间隔, 单位毫秒, 设置为 0 关闭
+    -- 定时基站定位间隔, 单位毫秒, 设置为 0 关闭周期定位
+    -- 注意: 开机联网后总会自动定位一次, 坐标用于开机通知与「状态」指令
     LOCATION_INTERVAL = 0,
 
     -- 基站小区信息刷新间隔, 单位毫秒 (走网络信令, 过频会增加流量计数与耗电)
-    CELLINFO_INTERVAL = 300000,                -- 默认 5 分钟, 最低 1 分钟
+    CELLINFO_INTERVAL = 300000,                -- 默认 5 分钟; 低于 1 分钟回退默认值
 
     -- 定时开关飞行模式间隔, 单位毫秒, 设置为 0 关闭
     FLYMODE_INTERVAL = 1000 * 60 * 60 * 12,
@@ -57,11 +70,17 @@ return {
     -- 通知内容追加更多信息 (通知内容增加会导致流量消耗增加)
     NOTIFY_APPEND_MORE_INFO = true,
 
-    -- 通知最大重发次数
+    -- 日志中是否打印短信/通知正文
+    -- 默认 false: 串口日志只记录内容长度, 避免验证码/银行动账等信息泄漏
+    -- 排查转发问题时改为 true 可查看完整内容
+    LOG_SMS_CONTENT = false,
+
+    -- 通知最大重发次数 (0 = 失败后不重发, 仅尝试一次)
     NOTIFY_RETRY_MAX = 20,
 
     -- 本机号码, 优先使用 mobile.number() 接口获取, 如果获取不到则使用此号码
-    FALLBACK_LOCAL_NUMBER = "+8615682885113",
+    -- 留空表示不设置备用号码; 公开模板不要填写真实号码, 实际使用时填自己的号码
+    FALLBACK_LOCAL_NUMBER = "",
 
     -- SIM 卡 pin 码
     PIN_CODE = "",
@@ -100,6 +119,7 @@ return {
 
     -- 允许下指令的 QQ openid 白名单 (防止他人操控设备)
     -- 未配置的用户发消息会收到欢迎回复(含其 openid 与配置方法), 每个 openid 最多 3 次
+    -- 安全提示: 白名单账号可读取最近短信(含号码/正文)、代发短信、重启设备, 只加入可信账号
     QQBOT_ALLOW = {
         -- "你的openid",
     },
@@ -148,8 +168,8 @@ return {
     },
 
     -- ==================== 5. 备用通知 ====================
-    -- 转发规则失败/开机通知失败/来电时的兜底通知渠道, 留空 = 不启用
-    -- 默认备用渠道为 feishu (见 util_notify)
+    -- 转发规则全部失败/无规则时的兜底渠道, 留空 = 不启用
+    -- 自动挑选第一个已配置的渠道 (feishu -> dingtalk -> wecom -> custom_post); 全部留空则不做备用重试
     FEISHU_WEBHOOK = "",
     FEISHU_SECRET = "",                      -- 可选, 飞书签名
     WECOM_WEBHOOK = "",

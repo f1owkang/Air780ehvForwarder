@@ -1,6 +1,9 @@
 local util_location = {}
 local TaskManager = require("util_task")
 
+-- Lua 5.1 兼容层: 部分固件提供全局 unpack, 新固件只有 table.unpack
+local unpack = table.unpack or unpack
+
 -- 使用局部变量避免全局污染
 local PRODUCT_KEY = "v32xEAKsGTIEQxtqgwCldp5aPlcnPs3K"
 local lbsLoc = require("lbsLoc")
@@ -27,17 +30,27 @@ end
 local function getMapLink(lat, lng)
     lat, lng = lat or 0, lng or 0
     local map_link = ""
-    if lat ~= 0 and lng ~= 0 then map_link = "http://apis.map.qq.com/uri/v1/marker?coord_type=1&marker=title:+;coord:" .. lat .. "," .. lng end
+    if lat ~= 0 and lng ~= 0 then map_link = "https://apis.map.qq.com/uri/v1/marker?coord_type=1&marker=title:+;coord:" .. lat .. "," .. lng end
     log.debug("util_location.getMapLink", map_link)
     return map_link
 end
 
 --- lbsLoc.request 回调
+-- time 为服务器返回的时间字节串, 但固件版本差异下也可能是数字/表, 必须做类型防护
 local function getLocCb(result, lat, lng, addr, time, locType)
-    log.info("util_location.getLocCb", "result,lat,lng,time,locType:", result, lat, lng, time and time:toHex(), locType)
+    local time_text = "?"
+    if type(time) == "string" then
+        local ok, hex = pcall(function() return time:toHex() end)
+        if ok then
+            time_text = hex
+        end
+    end
+    log.info("util_location.getLocCb", "result,lat,lng,time,locType:", result, lat, lng, time_text, locType)
     -- 获取经纬度成功, 坐标系WGS84
-    if result == 0 and lat and lng then
+    if result == 0 and tonumber(lat) and tonumber(lng) then
         cache.lbs_data = { lat, lng }
+    else
+        log.warn("util_location.getLocCb", "定位失败", result)
     end
 end
 
@@ -49,7 +62,12 @@ local function refreshCellInfo(timeout)
         log.info("util_location.refreshCellInfo", "running, wait...")
     else
         cache.is_req_cell_info_running = true
-        mobile.reqCellInfo(timeout or 20) -- 单位: 秒
+        local ok, err = pcall(mobile.reqCellInfo, timeout or 20) -- 单位: 秒
+        if not ok then
+            cache.is_req_cell_info_running = false
+            log.error("util_location.refreshCellInfo", "请求小区信息异常:", err)
+            return
+        end
     end
     -- 带超时兜底: 无网时 CELL_INFO_UPDATE 可能永不发布, 不能让任务永久挂死
     local got = sys.waitUntil("CELL_INFO_UPDATE", 30000)
@@ -62,20 +80,35 @@ end
 
 --- 刷新基站定位信息
 -- @param timeout 超时时间(单位: 毫秒)
+-- @return boolean 是否启动/提交了刷新
 function util_location.refresh(timeout)
-    timeout = type(timeout) == "number" and timeout or nil
+    timeout = type(timeout) == "number" and timeout or 20000
 
-    -- 删除已存在的任务，避免重复创建
-    TaskManager.delete(REFRESH_TASK_NAME)
+    -- 防止重复刷新互相删除任务: 上一次 refresh 尚未走完时直接跳过
+    if cache.refresh_running then
+        log.info("util_location", "上一次定位刷新尚未结束, 跳过本次")
+        return false
+    end
+    cache.refresh_running = true
 
-    TaskManager.create(REFRESH_TASK_NAME, function()
-        refreshCellInfo()
-        lbsLoc.request(getLocCb, nil, timeout)
-    end, function(success, err)
-        if not success then
-            log.error("util_location", "refresh task failed:", err)
+    local task = TaskManager.create(REFRESH_TASK_NAME, function()
+        local ok, err = pcall(function()
+            refreshCellInfo()
+            -- 第 4 个参数是 productKey: 不传时 lbsLoc 会读取全局 _G.PRODUCT_KEY,
+            -- 本项目未定义该全局变量, 必须显式传入, 否则定位请求必然失败
+            lbsLoc.request(getLocCb, nil, timeout, PRODUCT_KEY)
+        end)
+        cache.refresh_running = false
+        if not ok then
+            log.error("util_location", "定位刷新异常:", err)
         end
     end)
+    if not task then
+        cache.refresh_running = false
+        log.error("util_location", "定位刷新任务创建失败")
+        return false
+    end
+    return true
 end
 
 --- 获取位置信息
@@ -113,13 +146,15 @@ end
 function util_location.cleanup()
     util_location.stopCellInfoRefresh()
     TaskManager.delete(REFRESH_TASK_NAME)
+    cache.refresh_running = false
+    cache.is_req_cell_info_running = false
 end
 
 sys.subscribe("CELL_INFO_UPDATE", function() log.debug("EVENT.CELL_INFO_UPDATE") end)
 
 -- 模块加载时自动启动基站信息刷新
 sys.taskInit(function()
-    sys.waitUntil("IP_READY", config.NETWORK_TIMEOUT_SHORT)
+    sys.waitUntil("IP_READY", config.NETWORK_TIMEOUT_SHORT or 10000)
     util_location.startCellInfoRefresh()
 end)
 

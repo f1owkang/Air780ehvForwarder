@@ -16,3 +16,6 @@ desktop.ini
 
 # Luatools 本地生成物
 .luatools/
+
+# 本地发布包
+dist/

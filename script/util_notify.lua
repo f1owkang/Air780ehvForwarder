@@ -1,5 +1,6 @@
 local util_channel = require "util_channel"
 local util_mobile = require "util_mobile"
+local util_log = require "util_log"
 local TaskManager = require "util_task"
 
 local util_notify = {}
@@ -18,7 +19,7 @@ local error_count = 0
 -- 是否已从 fskv 恢复过 (每上电一次)
 local restored = false
 
---- 默认备用渠道: 自动挑选第一个已配置的渠道, 都没配置时回退 feishu (发不出去也会按失败重试)
+--- 默认备用渠道: 自动挑选第一个已配置的渠道; 都没配置时返回空表 (备用通知未启用)
 local function defaultChannels()
     local candidates = {
         { "feishu", config.FEISHU_WEBHOOK },
@@ -31,7 +32,12 @@ local function defaultChannels()
             return { c[1] }
         end
     end
-    return { "feishu" }
+    return {}
+end
+
+--- 是否配置了可用的备用通知渠道
+function util_notify.hasChannel()
+    return #defaultChannels() > 0
 end
 
 --- 发送通知
@@ -53,14 +59,18 @@ local function send(msg, channel)
         return true
     end
 
-    -- 发送通知
-    local code, headers, body = util_channel[channel](msg)
-    if code == nil then
-        -- code 为 nil 说明渠道函数自身失败(未配置/内部异常), 按失败处理进入重试, 避免静默丢弃
-        log.error("util_notify.send", "发送通知失败(nil code), 等待重发", "渠道", channel, "body:", body)
+    -- 发送通知 (渠道实现可能因响应非 JSON / 未配置字段抛错, 必须转为失败重试而不是中断轮询任务)
+    local call_ok, code, headers, body = pcall(util_channel[channel], msg)
+    if not call_ok then
+        log.error("util_notify.send", "渠道实现异常, 等待重发", "渠道", channel, "错误", code)
         return false
     end
-    if code >= 200 and code < 400 and code ~= 408 and code ~= 409 and code ~= 425 and code ~= 429 then
+    if type(code) ~= "number" then
+        -- code 不是数字说明渠道函数自身失败(未配置/内部异常/返回布尔), 按失败处理进入重试, 避免静默丢弃
+        log.error("util_notify.send", "发送通知失败(code 非数字), 等待重发", "渠道", channel, "code:", code, "body:", body)
+        return false
+    end
+    if code >= 200 and code < 300 then
         log.info("util_notify.send", "发送通知成功", "code:", code, "body:", body)
         return true
     end
@@ -73,13 +83,14 @@ end
 -- @param channels 通知渠道
 -- @param id 消息唯一标识
 function util_notify.add(msg, channels, id)
-    -- 添加调试信息
-    log.info("util_notify.add", "收到通知消息", "类型", type(msg), "内容", tostring(msg))
+    -- 添加调试信息 (正文默认脱敏, 避免验证码等敏感信息进串口日志)
+    local preview = type(msg) == "table" and ("表(" .. #msg .. " 行)") or util_log.sms(msg)
+    log.info("util_notify.add", "收到通知消息", "类型", type(msg), "内容", preview)
 
     -- 可选：上线通知过滤（如果不需要可以注释掉）
     if config.FILTER_BOOT_NOTIFY and type(msg) == "string" and msg:find("#BOOT_") then
         log.info("util_notify.add", "过滤上线通知", "FILTER_BOOT_NOTIFY", config.FILTER_BOOT_NOTIFY)
-        return
+        return false
     end
 
     msg_count = msg_count + 1
@@ -87,15 +98,45 @@ function util_notify.add(msg, channels, id)
 
     if id == nil or id == "" then
         id = FSKV_KEY_PREFIX .. "t" .. os.time() .. "c" .. msg_count .. "r" .. math.random(9999)
+    else
+        id = tostring(id)
     end
 
     if type(msg) == "table" then
-        msg = table.concat(msg, "\n")
+        local parts = {}
+        for _, v in ipairs(msg) do
+            parts[#parts + 1] = tostring(v or "")
+        end
+        msg = table.concat(parts, "\n")
+    elseif type(msg) ~= "string" then
+        msg = tostring(msg or "")
+    end
+    if msg == "" then
+        log.error("util_notify.add", "消息内容为空, 丢弃", "ID", id)
+        return false
     end
 
     channels = channels or defaultChannels()
     if type(channels) ~= "table" then
         channels = { channels }
+    end
+
+    -- 过滤非字符串/空/未知渠道名, 避免后续 table.concat 或无效队列项
+    local valid_channels = {}
+    for _, channel in ipairs(channels) do
+        if type(channel) == "string" and channel ~= "" then
+            if util_channel[channel] then
+                valid_channels[#valid_channels + 1] = channel
+            else
+                log.warn("util_notify.add", "忽略未知通知渠道", channel)
+            end
+        end
+    end
+    channels = valid_channels
+
+    if #channels == 0 then
+        log.info("util_notify.add", "未配置备用通知渠道, 丢弃本次通知", "ID", id)
+        return false
     end
 
     log.info("util_notify.add", "通知渠道配置", table.concat(channels, ","))
@@ -107,12 +148,13 @@ function util_notify.add(msg, channels, id)
 
     sys.publish("NEW_MSG")
     log.info("util_notify.add", "发布NEW_MSG事件", "队列长度", #msg_queue)
+    return true
 end
 
 --- 轮询消息队列, 发送成功则从队列中删除, 发送失败则等待下次
 local function poll()
-    -- 打印网络状态
-    if mobile.status() ~= 1 then
+    -- 打印网络状态 (漫游/仅短信注册不算异常)
+    if not util_mobile.isNetworkRegistered() then
         log.warn("util_notify.poll", "mobile.status", mobile.status(), util_mobile.status())
     end
 
@@ -138,7 +180,7 @@ local function poll()
 
     -- 超过最大重发次数: 放弃并清理 fskv 键, 避免孤儿键长期堆积
     if item.retry > (config.NOTIFY_RETRY_MAX or 20) then
-        log.warn("util_notify.poll", "超过最大重发次数, 放弃重发", item.msg)
+        log.warn("util_notify.poll", "超过最大重发次数, 放弃重发", util_log.sms(item.msg))
         if fskv.get(item.id) then
             fskv.del(item.id)
         end
@@ -163,30 +205,17 @@ local function poll()
     item.retry = item.retry + 1
     table.insert(msg_queue, item)
     log.info("util_notify.poll", "等待下次重发", "当前重发次数", item.retry, "连续失败次数", error_count)
-    sys.waitUntil("IP_READY", config.NETWORK_TIMEOUT_SHORT)
+    sys.waitUntil("IP_READY", config.NETWORK_TIMEOUT_SHORT or 10000)
 
     -- 优化飞行模式操作策略，减少频率
     local flymode_threshold = config.FLYMODE_THRESHOLD or 4  -- 从配置读取阈值
     if config.FLYMODE_ENABLE and error_count >= flymode_threshold and error_count % flymode_threshold == 0 then
         -- 开关飞行模式，增加恢复时间
         log.warn("util_notify.poll", "连续失败次数过多, 开关飞行模式", error_count)
-        log.info("util_notify.poll", "开启飞行模式")
-        mobile.flymode(0, true)
-
-        -- 等待更长时间让网络模块完全重启
-        sys.wait(3000)  -- 等待3秒
-
-        log.info("util_notify.poll", "关闭飞行模式")
-        mobile.flymode(0, false)
-
-        -- 等待网络重新注册
-        sys.wait(5000)  -- 等待5秒
-
-        -- 等待IP_READY事件，但设置超时
-        if not sys.waitUntil("IP_READY", config.NETWORK_TIMEOUT_DEFAULT) then
-            log.warn("util_notify.poll", "飞行模式操作后网络未就绪")
-        else
+        if util_mobile.flymodeCycle(config.NETWORK_TIMEOUT_DEFAULT or 60000) then
             log.info("util_notify.poll", "飞行模式操作后网络已就绪")
+        else
+            log.warn("util_notify.poll", "飞行模式操作后网络未就绪")
         end
     end
 
@@ -222,6 +251,7 @@ local function restoreFromFskv()
         log.warn("util_notify", "fskv.iter 失败, 跳过断电恢复")
         return
     end
+    local fallback_channel = defaultChannels()[1]
     local count = 0
     local to_delete = {}  -- 删除操作放到遍历结束后执行
     local ok, err = pcall(function()
@@ -233,7 +263,7 @@ local function restoreFromFskv()
             -- 兼容旧版 "msg-t" 前缀的遗留键
             if type(key) == "string" and (key:sub(1, #FSKV_KEY_PREFIX) == FSKV_KEY_PREFIX or key:sub(1, 5) == "msg-t") then
                 local value = fskv.get(key)
-                local channel, msg = defaultChannels()[1], value
+                local channel, msg = fallback_channel, value
                 local ok_dec, data = pcall(json.decode, value)
                 if ok_dec and type(data) == "table" and type(data.channel) == "string" and type(data.msg) == "string" then
                     channel, msg = data.channel, data.msg
@@ -286,7 +316,7 @@ end
 
 -- 自动启动轮询任务
 sys.taskInit(function()
-    sys.waitUntil("IP_READY", config.NETWORK_TIMEOUT_SHORT)
+    sys.waitUntil("IP_READY", config.NETWORK_TIMEOUT_SHORT or 10000)
     util_notify.startPoll()
 end)
 

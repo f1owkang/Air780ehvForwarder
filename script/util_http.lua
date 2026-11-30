@@ -1,4 +1,5 @@
 local util_http = {}
+local util_netled = require "util_netled"
 
 -- 用于生成 http 请求的 id
 local http_count = 0
@@ -17,6 +18,31 @@ local luat_http_code_desc = {
     [-8] = "HTTP_ERROR_TIMEOUT",
     [-9] = "HTTP_ERROR_FOTA",
 }
+
+--- 日志脱敏: 隐藏 URL 查询串中的 key/token/secret 等值
+-- @param url 原始 URL
+-- @return string 脱敏后的 URL
+function util_http.maskUrl(url)
+    if type(url) ~= "string" then
+        return tostring(url)
+    end
+    return (url:gsub("([?&][^=]+)=[^&]*", "%1=***"))
+end
+
+--- 解析渠道响应中的业务错误码
+-- 企业微信/钉钉返回 errcode, 飞书返回 code; HTTP 200 不代表业务成功
+-- @param response 响应体字符串
+-- @return number|nil 业务错误码, 无法解析时返回 nil
+function util_http.errorCode(response)
+    if type(response) ~= "string" or response == "" then
+        return nil
+    end
+    local ok, data = pcall(json.decode, response)
+    if not ok or type(data) ~= "table" then
+        return nil
+    end
+    return tonumber(data.errcode) or tonumber(data.code)
+end
 
 --- 对 http.request 的封装
 -- @param timeout 超时时间(单位: 毫秒)

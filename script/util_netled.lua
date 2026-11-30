@@ -8,58 +8,37 @@ local netled_duration = netled_default_duration
 local netled_interval = netled_default_interval
 
 local netled_inited = false
+local netled_ctl = nil          -- gpio 输出函数 (gpio.setup 返回值)
 
--- 任务名称常量
-local BREATH_TASK_NAME = "util_netled_breath"
 local CONTROL_TASK_NAME = "util_netled_control"
 
--- 启动呼吸灯效果任务
-function util_netled.startBreath()
-    TaskManager.create(BREATH_TASK_NAME, function()
-        local nums = { 0, 1, 2, 4, 6, 12, 16, 21, 27, 34, 42, 51, 61, 72, 85, 100, 100 }
-        local len = #nums
-        while true do
-            for i = 1, len, 1 do
-                pwm.open(4, 1000, nums[i])
-                local result = sys.waitUntil("NET_LED_INIT", 25)
-                if result then
-                    pwm.close(4)
-                    return
-                end
-            end
-            for i = len, 1, -1 do
-                pwm.open(4, 1000, nums[i])
-                local result = sys.waitUntil("NET_LED_INIT", 25)
-                if result then
-                    pwm.close(4)
-                    return
-                end
-            end
-        end
-    end, function(success, err)
-        if not success then
-            log.error("util_netled", "breath task failed:", err)
-        end
-    end)
-end
-
--- 停止呼吸灯效果
-function util_netled.stopBreath()
-    TaskManager.delete(BREATH_TASK_NAME)
-    pwm.close(4)
-end
-
--- 注册网络后开始闪烁
+--- 注册网络后开始闪烁 (引脚由 config.NETLED_PIN 控制, false 关闭)
 function util_netled.init()
     if netled_inited then return end
     netled_inited = true
-    sys.publish("NET_LED_INIT")
+
+    local pin = config.NETLED_PIN
+    if pin == false then
+        log.info("util_netled", "网络状态 LED 已禁用 (NETLED_PIN=false)")
+        return
+    end
+    pin = pin or 27
+
+    -- gpio.setup 在引脚非法/固件不支持时可能抛错; 不能让它中断 main 的联网初始化任务
+    local ok_setup, ctl = pcall(gpio.setup, pin, 0, gpio.PULLUP)
+    netled_ctl = ok_setup and ctl or nil
+    if type(netled_ctl) ~= "function" then
+        log.warn("util_netled", "GPIO 初始化失败, 网络状态 LED 不可用", "引脚", pin,
+            ok_setup and "" or ctl)
+        netled_ctl = nil
+        return
+    end
+    pcall(netled_ctl, 0)
 
     TaskManager.createLoop(CONTROL_TASK_NAME, function()
-        local netled = gpio.setup(27, 0, gpio.PULLUP)
-        netled(1)
+        if netled_ctl then pcall(netled_ctl, 1) end
         sys.waitUntil("NET_LED_UPDATE", netled_duration)
-        netled(0)
+        if netled_ctl then pcall(netled_ctl, 0) end
         sys.waitUntil("NET_LED_UPDATE", netled_interval)
     end, 0, function(success, err)
         if not success then
@@ -77,16 +56,18 @@ function util_netled.blink(duration, interval, restore)
     if restore then sys.timerStart(util_netled.blink, restore) end
 end
 
--- 停止网络LED控制任务
+-- 停止网络 LED 控制任务
 function util_netled.stop()
     TaskManager.stopLoop(CONTROL_TASK_NAME)
+    if netled_ctl then
+        pcall(netled_ctl, 0)
+    end
     netled_inited = false
 end
 
--- 清理所有LED相关任务
+-- 清理所有 LED 相关任务
 function util_netled.cleanup()
     util_netled.stop()
-    util_netled.stopBreath()
 end
 
 return util_netled

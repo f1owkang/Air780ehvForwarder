@@ -1,7 +1,8 @@
 local util_notify = require "util_notify"
-local util_http = require "util_http"
 local util_smtp = require "util_smtp"
 local util_mobile = require "util_mobile"
+local util_log = require "util_log"
+local util_forward_send = require "util_forward_send"
 local TaskManager = require "util_task"
 
 local util_forward = {}
@@ -10,14 +11,62 @@ local util_forward = {}
 local forward_seq = 0
 
 -- 转发规则配置 (统一在 config.lua 的 FORWARD_RULES 段)
-local forward_rules = config.FORWARD_RULES or {}
+local forward_rules = {}
+
+-- 支持的规则渠道 (两套通知体系的命名不同: 规则转发用 dingding, 备用通知用 dingtalk)
+local VALID_CHANNELS = {
+    wecom = true,
+    feishu = true,
+    dingding = true,
+    custom_post = true,
+    email = true,
+    qq = true,
+}
+
+--- 解析并校验当前转发规则
+local function refreshForwardRules()
+    local raw = type(config.FORWARD_RULES) == "table" and config.FORWARD_RULES or {}
+    local valid = {}
+    for i, rule in ipairs(raw) do
+        if type(rule) ~= "table" then
+            log.error("util_forward", "规则格式错误, 已跳过", "索引", i, type(rule))
+        else
+            valid[#valid + 1] = rule
+            if not VALID_CHANNELS[rule.channel] then
+                log.warn("util_forward", "规则渠道未知", "索引", i, "渠道", tostring(rule.channel))
+            end
+            if rule.regular ~= nil and type(rule.regular) ~= "string" then
+                log.warn("util_forward", "规则 regular 字段应为字符串", "索引", i)
+            end
+            if rule.keyword ~= nil and type(rule.keyword) ~= "string" then
+                log.warn("util_forward", "规则 keyword 字段应为字符串", "索引", i)
+            end
+            if rule.keyword ~= nil and rule.regular ~= nil then
+                log.warn("util_forward", "规则同时配置 keyword 与 regular, 以 regular 为准", "索引", i)
+            end
+            if rule.keyword == "" or rule.regular == "" then
+                log.warn("util_forward", "规则匹配字段为空, 将匹配所有消息", "索引", i)
+            end
+            if rule.keyword == nil and rule.regular == nil then
+                log.warn("util_forward", "规则未配置匹配条件, 将匹配所有消息", "索引", i)
+            end
+            if rule.channel == "custom_post" and type(rule.post_body) ~= "table" then
+                log.warn("util_forward", "custom_post 未配置 post_body, 将使用默认消息体", "索引", i)
+            end
+        end
+    end
+    forward_rules = valid
+end
+
+refreshForwardRules()
+
 
 -- 规则匹配条件的日志描述
 local function matchDesc(rule)
     if rule.regular then
-        return "正则:" .. rule.regular
+        return "正则:" .. tostring(rule.regular)
     elseif rule.keyword then
-        return "关键词:" .. rule.keyword
+        return "关键词:" .. tostring(rule.keyword)
     else
         return "无匹配条件(匹配所有)"
     end
@@ -50,12 +99,12 @@ local function matchRule(content, rule)
         return true
     end
 
-    if pattern == "all" then
-        return true
-    end
-
     if rule.regular then
-        -- 正则模式匹配
+        -- 正则模式匹配 (区分大小写); "all" 只对 keyword 有特殊含义
+        if type(pattern) ~= "string" then
+            log.error("util_forward", "正则规则内容不是字符串", tostring(pattern))
+            return false
+        end
         local ok, result = pcall(string.find, content, pattern)
         if not ok then
             log.error("util_forward", "正则模式语法错误", pattern, result)
@@ -64,153 +113,17 @@ local function matchRule(content, rule)
         return result ~= nil
     else
         -- 关键词部分匹配，不区分大小写
-        return string.find(string.lower(content), string.lower(pattern)) ~= nil
-    end
-end
-
--- 企业微信转发函数
-local function sendToWeCom(msg, webhook)
-    if not webhook or webhook == "" then
-        log.error("util_forward", "企业微信webhook为空")
-        return false
-    end
-
-    local header = { ["Content-Type"] = "application/json; charset=utf-8" }
-    local body = { msgtype = "text", text = { content = msg } }
-
-    log.info("util_forward", "发送到企业微信", "webhook", webhook)
-    local code, headers, response = util_http.fetch(nil, "POST", webhook, header, json.encode(body))
-
-    -- 企业微信 200 但 errcode 非 0 也算失败 (系统繁忙 -1 / 接口限流 45009)
-    if code == 200 and type(response) == "string" and response ~= "" then
-        local ok, data = pcall(json.decode, response)
-        if ok and type(data) == "table" and (data.errcode == -1 or data.errcode == 45009) then
-            log.error("util_forward", "企业微信发送失败(errcode)", data.errcode, response)
+        if type(pattern) ~= "string" then
+            log.error("util_forward", "关键词规则内容不是字符串", tostring(pattern))
             return false
         end
-    end
-
-    if code and code >= 200 and code < 300 then
-        log.info("util_forward", "企业微信发送成功", "状态码", code)
-        return true
-    else
-        log.error("util_forward", "企业微信发送失败", "状态码", code, "响应", response)
-        return false
-    end
-end
-
--- 飞书转发函数（支持加签，与备用通知渠道能力对齐）
-local function sendToFeishu(msg, webhook, secret)
-    if not webhook or webhook == "" then
-        log.error("util_forward", "飞书webhook为空")
-        return false
-    end
-
-    local header = { ["Content-Type"] = "application/json; charset=utf-8" }
-    local body = { msg_type = "text", content = { text = msg } }
-
-    -- 如果配置了密钥，需要签名（与 util_channel.feishu 同一套算法）
-    if secret and secret ~= "" then
-        local timestamp = tostring(os.time())
-        local string_to_sign = timestamp .. "\n" .. secret
-        body.timestamp = timestamp
-        body.sign = crypto.hmac_sha256(string_to_sign, secret):fromHex():toBase64():urlEncode()
-    end
-
-    log.info("util_forward", "发送到飞书", "webhook", webhook)
-    local code, headers, response = util_http.fetch(nil, "POST", webhook, header, json.encode(body))
-
-    if code and code >= 200 and code < 300 then
-        log.info("util_forward", "飞书发送成功", "状态码", code)
-        return true
-    else
-        log.error("util_forward", "飞书发送失败", "状态码", code, "响应", response)
-        return false
-    end
-end
-
--- 钉钉转发函数
-local function sendToDingding(msg, webhook, secret)
-    if not webhook or webhook == "" then
-        log.error("util_forward", "钉钉webhook为空")
-        return false
-    end
-
-    local url = webhook
-
-    -- 如果配置了密钥，需要签名
-    if secret and secret ~= "" then
-        local timestamp = tostring(os.time()) .. "000"
-        local sign = crypto.hmac_sha256(timestamp .. "\n" .. secret, secret):fromHex():toBase64():urlEncode()
-        url = url .. "&timestamp=" .. timestamp .. "&sign=" .. sign
-    end
-
-    local header = { ["Content-Type"] = "application/json; charset=utf-8" }
-    local body = { msgtype = "text", text = { content = msg } }
-
-    log.info("util_forward", "发送到钉钉", "url", url)
-    local code, headers, response = util_http.fetch(nil, "POST", url, header, json.encode(body))
-
-    -- 钉钉 200 但 errcode 非 0 也算失败: 限流 -1/410100、时间戳过期 310000 (与 util_channel 对齐)
-    if code == 200 and type(response) == "string" and response ~= "" then
-        local ok, data = pcall(json.decode, response)
-        if ok and type(data) == "table" then
-            local errcode = data.errcode or 0
-            if errcode == -1 or errcode == 410100 then
-                log.error("util_forward", "钉钉发送失败(限流)", errcode, response)
-                return false
-            end
-            if errcode == 310000 and data.errmsg and (data.errmsg:find("timestamp") or data.errmsg:find("过期")) then
-                socket.sntp()
-                log.error("util_forward", "钉钉发送失败(时间戳过期)", response)
-                return false
-            end
+        -- keyword 大小写不敏感, "ALL" 也应等价于 "all"
+        if string.lower(pattern) == "all" then
+            return true
         end
-    end
-
-    if code and code >= 200 and code < 300 then
-        log.info("util_forward", "钉钉发送成功", "状态码", code)
-        return true
-    else
-        log.error("util_forward", "钉钉发送失败", "状态码", code, "响应", response)
-        return false
-    end
-end
-
--- 自定义POST转发函数
-local function sendToCustomPost(msg, webhook, content_type, post_body)
-    if not webhook or webhook == "" then
-        log.error("util_forward", "自定义POST webhook为空")
-        return false
-    end
-
-    local header = { ["content-type"] = content_type or "application/json" }
-    local body = post_body or { title = "消息通知", desp = msg }
-
-    -- 替换消息占位符
-    local function replacePlaceholders(obj)
-        for k, v in pairs(obj) do
-            if type(v) == "string" then
-                obj[k] = string.gsub(v, "{msg}", msg)
-            elseif type(v) == "table" then
-                replacePlaceholders(v)
-            end
-        end
-    end
-
-    replacePlaceholders(body)
-
-    local body_json = json.encode(body)
-
-    log.info("util_forward", "发送自定义POST", "url", webhook, "content-type", content_type)
-    local code, headers, response = util_http.fetch(nil, "POST", webhook, header, body_json)
-
-    if code and code >= 200 and code < 300 then
-        log.info("util_forward", "自定义POST发送成功", "状态码", code)
-        return true
-    else
-        log.error("util_forward", "自定义POST发送失败", "状态码", code, "响应", response)
-        return false
+        -- keyword 是字面关键词, 不是 Lua pattern: 必须用 plain 模式,
+        -- 否则 "100%" / "a+b" 等关键词会被当成模式, 轻则误匹配, 重则 error
+        return string.find(string.lower(content), string.lower(pattern), 1, true) ~= nil
     end
 end
 
@@ -221,18 +134,18 @@ local function sendByChannel(msg, channel, rule)
         return false
     end
 
-    log.info("util_forward", "根据渠道发送消息", "渠道", channel, "消息", msg)
+    log.info("util_forward", "根据渠道发送消息", "渠道", channel, "消息", util_log.sms(msg))
 
     local success = false
 
     if channel == "wecom" then
-        success = sendToWeCom(msg, rule.webhook)
+        success = util_forward_send.wecom(msg, rule.webhook)
     elseif channel == "feishu" then
-        success = sendToFeishu(msg, rule.webhook, rule.secret)
+        success = util_forward_send.feishu(msg, rule.webhook, rule.secret)
     elseif channel == "dingding" then
-        success = sendToDingding(msg, rule.webhook, rule.secret)
+        success = util_forward_send.dingding(msg, rule.webhook, rule.secret)
     elseif channel == "custom_post" then
-        success = sendToCustomPost(msg, rule.webhook, rule.content_type, rule.post_body)
+        success = util_forward_send.customPost(msg, rule.webhook, rule.content_type, rule.post_body)
     elseif channel == "email" then
         success = util_smtp.send(rule, msg)
     elseif channel == "qq" then
@@ -287,7 +200,11 @@ local function dispatchRules(content, matched_rules)
         for i, rule in ipairs(matched_rules) do
             log.info("util_forward", "执行转发规则", i .. "/" .. #matched_rules, "渠道", rule.channel)
 
-            if sendByChannel(content, rule.channel, rule) then
+            -- 单条规则异常不能中断整个任务, 否则后续规则和备用通知兜底都会被跳过
+            local call_ok, sent = pcall(sendByChannel, content, rule.channel, rule)
+            if not call_ok then
+                log.error("util_forward", "转发渠道异常", "渠道", rule.channel, sent)
+            elseif sent then
                 success_count = success_count + 1
                 log.info("util_forward", "转发成功", "渠道", rule.channel)
             else
@@ -300,6 +217,17 @@ local function dispatchRules(content, matched_rules)
             end
         end
         log.info("util_forward", "转发完成", "成功", success_count, "总计", #matched_rules)
+
+        -- 所有规则均失败时进入备用通知队列 (README 承诺的兜底能力)
+        -- 未配置备用渠道时只记录日志, 避免无意义重试与误触发飞行模式
+        if success_count == 0 and #matched_rules > 0 then
+            if util_notify.hasChannel and util_notify.hasChannel() then
+                log.warn("util_forward", "全部转发渠道失败, 转入备用通知队列")
+                util_notify.add(content)
+            else
+                log.error("util_forward", "全部转发渠道失败, 且未配置备用通知渠道")
+            end
+        end
     end)
 end
 
@@ -307,12 +235,23 @@ end
 -- @param msg 消息内容
 -- @param msg_type 消息类型 (可选)
 function util_forward.forwardMessage(msg, msg_type)
+    if type(msg) ~= "string" or msg == "" then
+        log.warn("util_forward", "消息内容为空，跳过转发")
+        return false
+    end
+
+    -- 上线通知过滤: 与备用通知队列保持同一语义 (转发规则匹配 "all" 时也应生效)
+    if config.FILTER_BOOT_NOTIFY and msg:find("#BOOT_", 1, true) then
+        log.info("util_forward", "过滤上线通知", "消息", util_log.sms(msg))
+        return false
+    end
+
     if not forward_rules or #forward_rules == 0 then
         log.warn("util_forward", "没有配置转发规则，跳过转发")
         return false
     end
 
-    log.info("util_forward", "开始转发消息", "类型", msg_type or "未知", "内容", msg)
+    log.info("util_forward", "开始转发消息", "类型", msg_type or "未知", "内容", util_log.sms(msg))
 
     local matched_rules = matchRules(msg)
     if #matched_rules == 0 then
@@ -330,14 +269,23 @@ end
 -- @param sender_number 发件人号码
 -- @param time 接收时间
 function util_forward.forwardSms(msg, sender_number, time)
+    if type(msg) ~= "string" or msg == "" then
+        log.warn("util_forward", "短信内容为空，跳过转发")
+        return false
+    end
+    sender_number = tostring(sender_number or "")
+    time = tostring(time or "")
+
     if not forward_rules or #forward_rules == 0 then
         log.warn("util_forward", "没有配置转发规则，使用默认转发")
-        -- 使用默认转发方式
-        util_notify.add({ msg, "", "发件号码: " .. sender_number, "发件时间: " .. time, "#SMS" })
-        return
+        local queued = util_notify.add({ msg, "", "发件号码: " .. sender_number, "发件时间: " .. time, "#SMS" })
+        if not queued then
+            log.error("util_forward", "无转发规则且未配置备用通知渠道, 短信未转发")
+        end
+        return queued
     end
 
-    log.info("util_forward", "开始转发短信", "发件人", sender_number, "内容", msg, "时间", time)
+    log.info("util_forward", "开始转发短信", "发件人", util_log.maskNumber(sender_number), "内容", util_log.sms(msg), "时间", time)
 
     local full_msg = { msg, "", "发件号码: " .. sender_number, "发件时间: " .. time, "#SMS" }
     local content = table.concat(full_msg, "\n")
@@ -350,16 +298,18 @@ function util_forward.forwardSms(msg, sender_number, time)
     local matched_rules = matchRules(msg)
     if #matched_rules == 0 then
         log.warn("util_forward", "没有匹配到任何转发规则")
-        return
+        return false
     end
 
     log.info("util_forward", "匹配到规则数量", #matched_rules)
     dispatchRules(content, matched_rules)
+    return true
 end
 
 --- 重新加载转发规则
 function util_forward.reloadRules()
     log.info("util_forward", "重新加载转发规则")
+    refreshForwardRules()
     return initForwardRules()
 end
 

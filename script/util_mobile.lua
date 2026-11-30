@@ -1,11 +1,51 @@
 local util_mobile = {}
+local util_location = require "util_location"
+local util_log = require "util_log"
+
+-- 飞行模式自愈重入保护: 定时任务/Qbot 指令/备用通知可能同时触发
+local flymode_running = false
+
+--- 移动网络是否已注册: 1=本地 5/6/7=漫游或仅短信 8/9/10=受限服务
+-- @param status 可选, 不传则读取 mobile.status()
+-- @return boolean
+function util_mobile.isNetworkRegistered(status)
+    local st = status or mobile.status()
+    return st == 1 or st == 5 or st == 6 or st == 7 or st == 8 or st == 9 or st == 10
+end
+
+--- 执行一次飞行模式自愈 (必须在协程中调用, 禁止在回调里直接调用)
+-- @param timeout 等待 IP_READY 的超时时间(毫秒)
+-- @return boolean 网络是否恢复
+function util_mobile.flymodeCycle(timeout)
+    if flymode_running then
+        log.warn("util_mobile", "飞行模式自愈已在进行中, 跳过本次")
+        return false
+    end
+    flymode_running = true
+    timeout = timeout or (config and config.NETWORK_TIMEOUT_DEFAULT) or 60000
+    log.warn("util_mobile", "飞行模式自愈开始")
+    local cycle_ok, cycle_err = pcall(function()
+        mobile.flymode(0, true)
+        sys.wait(3000)   -- 保持飞行模式 3 秒, 让网络模块完全掉线
+        mobile.flymode(0, false)
+    end)
+    if not cycle_ok then
+        log.error("util_mobile", "飞行模式切换异常, 尝试恢复网络", cycle_err)
+        pcall(mobile.flymode, 0, false)
+        flymode_running = false
+        return false
+    end
+    local ok = sys.waitUntil("IP_READY", timeout)
+    flymode_running = false
+    log.info("util_mobile", "飞行模式自愈结束", ok and "网络已就绪" or "网络未就绪")
+    return ok
+end
+
 --- 获取本机号码，支持多种方法和重试机制
--- @param max_retries number, 最大重试次数，默认3次
--- @param retry_delay number, 重试间隔毫秒，默认2000毫秒
+-- @param max_retries number, 最大重试次数，默认3次 (非协程环境不能等待, 重试间隔为 0)
 -- @return string|nil, 获取到的号码或nil
-function util_mobile.getLocalNumber(max_retries, retry_delay)
+function util_mobile.getLocalNumber(max_retries)
     max_retries = max_retries or 3
-    retry_delay = retry_delay or 2000
     local sim_id = mobile.simid()
     local network_status = mobile.status()
     log.info("util_mobile.getLocalNumber", "开始获取本机号码",
@@ -13,20 +53,20 @@ function util_mobile.getLocalNumber(max_retries, retry_delay)
 
     -- 简化版本：不使用sys.wait，避免在非协程环境中出错
     for retry = 1, max_retries do
-        -- 检查网络状态
-        if network_status == 1 then
+        -- 检查网络状态 (漫游/仅短信注册也算已注册)
+        if util_mobile.isNetworkRegistered(network_status) then
             -- 方法1: 直接获取号码
             local number = mobile.number(sim_id)
             if number and number ~= "" and number ~= "00000000000" then
-                log.info("util_mobile.getLocalNumber", "方法1获取成功", "号码:", number, "重试次数:", retry)
+                log.info("util_mobile.getLocalNumber", "方法1获取成功", "号码:", util_log.maskNumber(number), "重试次数:", retry)
                 return number
             end
             -- 方法2: 通过IMSI推断（部分运营商可以从IMSI推断号码段）
             local imsi = mobile.imsi(sim_id)
-            log.info("util_mobile.getLocalNumber", "尝试方法2: IMSI分析", "IMSI:", imsi)
+            log.info("util_mobile.getLocalNumber", "尝试方法2: IMSI分析", "IMSI", imsi and "已获取" or "无")
             -- 方法3: 通过ICCID分析SIM卡信息
             local iccid = mobile.iccid(sim_id)
-            log.info("util_mobile.getLocalNumber", "尝试方法3: ICCID分析", "ICCID:", iccid)
+            log.info("util_mobile.getLocalNumber", "尝试方法3: ICCID分析", "ICCID", iccid and "已获取" or "无")
         else
             log.warn("util_mobile.getLocalNumber", "网络未注册", "状态:", network_status, "重试:", retry)
         end
@@ -69,7 +109,12 @@ function util_mobile.getDeviceIdentifiers()
     -- SIM卡ID
     local simid = mobile.simid()
     identifiers.simid = simid
-    log.info("util_mobile.getDeviceIdentifiers", "设备标识符", json.encode(identifiers))
+    -- 不在串口日志中输出完整 IMEI/IMSI/ICCID (敏感设备标识), 只记录是否获取成功
+    log.info("util_mobile.getDeviceIdentifiers", "设备标识符",
+        "IMEI", identifiers.imei and "已获取" or "无",
+        "IMSI", identifiers.imsi and "已获取" or "无",
+        "ICCID", identifiers.iccid and "已获取" or "无",
+        "SIM", tostring(simid))
     return identifiers
 end
 --- 生成设备标识文本（用于通知显示）
@@ -140,7 +185,7 @@ end
 --- 获取 Band
 -- @return Band or -1
 function util_mobile.getBand()
-    local info = mobile.getCellInfo()[1] or {}
+    local info = (mobile.getCellInfo() or {})[1] or {}
     return info.band or -1
 end
 
@@ -180,15 +225,27 @@ function util_mobile.getOper(is_zh)
     end
 end
 --- 发送查询流量短信
+-- @return boolean 是否已提交发送
 function util_mobile.queryTraffic()
-    local imsi = mobile.imsi(mobile.simid()) or ""
-    local mcc_mnc = string.sub(imsi, 1, 5)
-    local oper = oper_data[mcc_mnc]
-    if oper and oper[3] then
-        sms.send(oper[3][1], oper[3][2])
-    else
-        log.warn("util_mobile.queryTraffic", "查询流量代码未配置")
+    local call_ok, result = pcall(function()
+        local imsi = mobile.imsi(mobile.simid()) or ""
+        local mcc_mnc = string.sub(imsi, 1, 5)
+        local oper = oper_data[mcc_mnc]
+        if oper and oper[3] then
+            local ok = sms.send(oper[3][1], oper[3][2])
+            if not ok then
+                log.error("util_mobile.queryTraffic", "查询流量短信发送失败", oper[3][1], oper[3][2])
+            end
+            return ok
+        end
+        log.warn("util_mobile.queryTraffic", "查询流量代码未配置", mcc_mnc)
+        return false
+    end)
+    if not call_ok then
+        log.error("util_mobile.queryTraffic", "查询流量异常", result)
+        return false
     end
+    return result == true
 end
 --- 获取网络状态
 -- @return 网络状态
@@ -214,10 +271,10 @@ function util_mobile.status()
 end
 --- 追加设备信息
 --- @return string
-function util_mobile.appendDeviceInfo()
+local function buildDeviceInfo()
     local msg = "\n"
     -- 本机号码
-    local number = util_mobile.getLocalNumber(2, 1000)  -- 减少重试次数和延迟，避免阻塞
+    local number = util_mobile.getLocalNumber(2)  -- 减少重试次数, 避免阻塞回调
     local number_source = ""
     if number and number ~= "" then
         number_source = "(系统获取)"
@@ -227,7 +284,7 @@ function util_mobile.appendDeviceInfo()
     end
     if number and number ~= "" then
         msg = msg .. "\n本机号码: " .. number .. " " .. number_source
-        log.info("util_mobile", "本机号码获取成功", number, number_source)
+        log.info("util_mobile", "本机号码获取成功", util_log.maskNumber(number), number_source)
     else
         log.warn("util_mobile", "无法获取本机号码，系统接口返回空，备用号码未配置")
         -- 添加设备标识信息作为替代
@@ -270,4 +327,16 @@ function util_mobile.appendDeviceInfo()
     end
     return msg
 end
+
+--- 追加设备信息 (任何设备接口异常都不影响通知/短信转发主流程)
+--- @return string
+function util_mobile.appendDeviceInfo()
+    local ok, msg = pcall(buildDeviceInfo)
+    if ok and type(msg) == "string" then
+        return msg
+    end
+    log.error("util_mobile", "设备信息追加异常", msg)
+    return "\n设备信息获取失败"
+end
+
 return util_mobile

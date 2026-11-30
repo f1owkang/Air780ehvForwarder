@@ -25,7 +25,7 @@ function TaskManager.create(name, func, callback)
 
     -- 注意: sysplus.taskInitEx 第 3 个回调是"收到非目标消息时的回调"(不是错误回调),
     -- 任务使用 waitMsg 时, 不匹配的消息都会走到这里 —— 只能忽略, 不能当作任务失败清理
-    local task = sysplus.taskInitEx(function()
+    local ok_init, task = pcall(sysplus.taskInitEx, function()
         local success, err = pcall(func)
         if not success then
             log.error("TaskManager", name, "task error:", err)
@@ -42,6 +42,10 @@ function TaskManager.create(name, func, callback)
             log.info("TaskManager", name, "非目标消息, 忽略", type(_msg))
         end
     end)
+    if not ok_init or not task then
+        log.error("TaskManager", "创建任务失败", name, ok_init and "nil task" or task)
+        return nil
+    end
 
     TaskManager.tasks[name] = task
     return task
@@ -57,7 +61,10 @@ function TaskManager.delete(name)
         if TaskManager.debug then
             log.info("TaskManager", "deleting task:", name)
         end
-        sysplus.taskDel(name)
+        local ok_del, err = pcall(sysplus.taskDel, name)
+        if not ok_del then
+            log.warn("TaskManager", "taskDel 异常, 强制清理记录", name, err)
+        end
         TaskManager.tasks[name] = nil
         return true
     end
