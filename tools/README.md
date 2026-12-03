@@ -56,7 +56,7 @@ fengari tools/smoke_test.lua
 pwsh -File tools/build_release.ps1
 ```
 
-默认要求工作区已提交（发布包对应已提交源码）；开发调试可加 `-AllowDirty`。脚本会拒绝把真实 `script/config.lua` 或 `.mimosa` 打进发布包，并只保留当前版本的 zip。
+默认要求工作区已提交（发布包对应已提交源码）。开发调试可加 `-AllowDirty`。脚本按发布目录和文件类型选取内容，真实 `script/config.lua` 不参与打包。固件仅收录通过 SHA256 校验的 V2058 文件。旧版本 zip 保留供回滚。
 
 ### 边界
 

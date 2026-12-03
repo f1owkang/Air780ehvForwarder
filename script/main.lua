@@ -1,5 +1,5 @@
 PROJECT = "air780ehv_forwarder"
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 log.info("main", PROJECT, VERSION)
 log.info("main", "开机原因", pm.lastReson())

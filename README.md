@@ -4,10 +4,10 @@
 
 **基于 LuatOS 的 Air780EHV 智能短信转发器 —— 短信一到，送达你的每个聊天软件**
 
-![version](https://img.shields.io/badge/Version-1.6.0-blue)
+![version](https://img.shields.io/badge/Version-1.6.1-blue)
 ![chip](https://img.shields.io/badge/Chip-Air780EHV-green)
 ![platform](https://img.shields.io/badge/Platform-LuatOS%20·%20Lua-orange)
-![channel](https://img.shields.io/badge/Channel-6%20种-purple)
+![channel](https://img.shields.io/badge/Channel-8%20种-purple)
 ![license](https://img.shields.io/badge/License-Apache%202.0-green)
 
 [功能特性](#功能特性) · [硬件要求](#硬件要求) · [快速开始](#快速开始) · [转发渠道](#转发渠道) · [Qbot-交互](#qbot-交互) · [已知问题](#已知问题) · [开源协议](#开源协议)
@@ -28,17 +28,28 @@
 | 特性 | 说明 |
 | --- | --- |
 | 🎯 智能匹配 | `keyword` 关键词（不区分大小写）或 `regular` Lua 正则，二选一；一条短信可命中多条规则同时转发 |
-| 📤 多渠道转发 | 企业微信 / 飞书 / 钉钉（支持加签）/ 自定义 POST / SMTP 邮件 / QQ 主动推送 |
+| 📤 多渠道转发 | 企业微信 / 飞书 / 钉钉（支持加签）/ 自定义 POST / SMTP 邮件 / QQ / Telegram / PushPlus |
 | 💬 Qbot 交互 | 设备直连（无需服务器），QQ 单聊或群 @ 下发指令，被动回复不受频控限制 |
 | 📊 设备信息附加 | 信号强度（RSRP/CSQ）、运营商、开机自动定位（可配置周期刷新）链接、开机时长自动附加到通知内容 |
 | 🛡️ 容错机制 | 转发失败自动进入备用通知队列并写入 fskv（断电可恢复，需配置第 5 节至少一个备用渠道）；连续失败自动开关飞行模式恢复网络；供电电压监控低电告警 |
 | ⚡ 无人值守 | 硬看门狗（9s 超时）、定时内存回收、定时重启（默认 72h，重启前检查活跃任务） |
 | 📟 多种控制入口 | 短信控制指令、QQ 指令、电源键短按/双击/长按快捷操作（电源键功能视平台，Air780EHV 不可用） |
 
+## 仓库目录
+
+| 目录 | 内容 |
+| --- | --- |
+| [script/](script/) | Luatools 烧录入口、配置示例及固件模块 |
+| [docs/](docs/) | [Telegram 配置](docs/Telegram.md)、硬件手册、变更日志及真机验收 |
+| [firmware/](firmware/) | 已验证的底层固件及校验信息 |
+| [tools/](tools/) | PC 冒烟测试及发布打包脚本 |
+
+`script/` 下按职责分组。`bot/` 放 QQ 和 Telegram 机器人，`core/` 放配置与任务管理，`device/` 放启动和硬件模块，`forward/` 放规则与通知队列，`net/` 放网络客户端，`sms/` 放短信处理。Luatools 会将 Lua 文件铺平到设备的脚本区，模块使用全局唯一的文件名加载，例如 `require "sms_store"`。[合宙 Lua 模块加载说明](https://docs.openluat.com/faq/2026-09-14/)
+
 ## 硬件要求
 
 - **模组**：Air780EHV（本项目目标芯片，实测 101 号固件）；同平台 Air780E / Air780EP 亦可
-- **固件**：需包含 websocket 核心库（Air780EHV 各编号固件均自带）；本项目实测 **LuatOS-SoC_V2050_Air780EHV_101.soc**（101 号 64 位固件）
+- **固件**：需包含 websocket 核心库（Air780EHV 各编号固件均自带）；本项目使用 **LuatOS-SoC_V2058_Air780EHV_101.soc**（101 号 64 位固件）
 - **网络**：4G SIM 卡（注意确认流量卡是否支持收发短信）
 - **供电**：3.3V–4.2V
 - **工具**：[Luatools 烧录工具](https://luatos.com/luatools/download/last)
@@ -61,7 +72,7 @@ FORWARD_RULES = {
 }
 ```
 
-3. **烧录**：Luatools 直接选择 `script` 文件夹导入全部脚本；固件优先选择仓库内 [`firmware/LuatOS-SoC_V2050_Air780EHV_101.soc`](firmware/LuatOS-SoC_V2050_Air780EHV_101.soc)（发布包内同样附带），也可使用外部同版本固件。下载失败请先**关闭电脑蓝牙**（蓝牙虚拟串口会干扰 Luatools 下载）；
+3. **烧录**：Luatools 选择 `script` 文件夹，核对下载列表包含各子目录中的 Lua 模块。旧工程升级时，重新导入脚本列表。固件优先选择仓库内 [`firmware/LuatOS-SoC_V2058_Air780EHV_101.soc`](firmware/LuatOS-SoC_V2058_Air780EHV_101.soc)（发布包内同样附带），也可使用外部同版本固件。下载失败请先**关闭电脑蓝牙**（蓝牙虚拟串口会干扰 Luatools 下载）；
 4. **验证**：向设备发送一条短信，目标渠道应收到消息；串口日志出现 `匹配到规则` 与 `转发成功` 即成功。
 5. **完整验收**：按 [`docs/验收清单.md`](docs/验收清单.md) 逐项检查转发、兜底、定位、Qbot、日志脱敏与无人值守能力。发布包内容与自检结果见 [`docs/发布说明.md`](docs/发布说明.md)。
 
@@ -75,6 +86,7 @@ FORWARD_RULES = {
 | 飞书 | `feishu` | `webhook`，可选 `secret` 签名 |
 | 钉钉 | `dingding` | `webhook`，可选 `secret` 加签 |
 | 自定义 POST | `custom_post` | `webhook`、`content_type`、`post_body`（`{msg}` 占位符会被替换为消息内容；`content_type` 含 `json` 时发 JSON，否则发表单编码） |
+| PushPlus | `pushplus` | `token` 必填，`title` 和群组编码 `topic` 可选。备用通知用 `PUSHPLUS_TOKEN`、`PUSHPLUS_TITLE`、`PUSHPLUS_TOPIC`，优先级排在自定义 POST 后。接口返回成功表示已受理。[PushPlus 官方接口](https://www.pushplus.plus/doc/guide/api.html) |
 | 邮件 | `email` | `smtp_server`、`smtp_port`、`smtp_ssl`、`smtp_username`、`smtp_password`、`email_from`、`email_to` |
 | QQ 推送 | `qq` | `openid`（单聊）或 `group_openid`（群），需在 `config.lua` 配置 `QQBOT_APPID/SECRET` |
 
@@ -223,6 +235,22 @@ QQBOT_ALLOW = { "你的openid" },
 
 > ⚠️ **白名单权限提示**：`QQBOT_ALLOW` 中的账号可通过 `短信` 指令读取最近短信（含发件号码与正文），并可执行 `发短信`、`重启` 等操作。请只加入可信账号；群聊中同样按成员 openid 校验，不要把不可信成员的 openid 加入白名单。
 
+#### 在 QQ 私聊中修改配置
+
+白名单用户私聊发送 `配置`，可查看通知开关和规则、目标编号。修改后在 60 秒内私聊发送 `确认`，也可发送 `取消`。保存成功后立即生效，重启后自动加载。
+
+| 指令示例 | 效果 |
+| --- | --- |
+| `配置 上线 开` | 过滤上线通知 |
+| `配置 设备 关` | 通知正文不再附加设备信息 |
+| `配置 规则 1 关键词 余额` | 规则 1 改用字面关键词匹配 |
+| `配置 规则 1 模式 ^余额` | 规则 1 改用区分大小写的 Lua pattern |
+| `配置 规则 1 目标 2` | 规则 1 改用本地配置第 2 条规则的渠道和连接参数 |
+| `配置 规则 1 启用 关` | 暂停规则 1 |
+| `配置 恢复` | 清除全部远程修改，恢复本地配置 |
+
+目标编号按 `config.lua` 的 `FORWARD_RULES` 顺序排列。新增规则、配置新目标或更换凭据时，从本地更新。重新排列或删除本地规则前，先执行 `配置 恢复`，避免原有覆盖值套用到不同规则。
+
 **生命周期欢迎**：用户添加机器人为好友时自动私信欢迎（含 openid 与配置方法）；机器人被拉入群时自动发送群问候（说明 @指令 与白名单要求）。欢迎额度与防刷限制共用（每 openid 3 次）。
 
 **管理端可选配置**（[q.qq.com](https://q.qq.com/) 控制台）：在「指令配置」中把常用指令登记为官方 `/` 斜杠指令（上限 24 个），输入 `/` 即可拉起官方指令面板，体验更原生。
@@ -253,7 +281,7 @@ QQBOT_ALLOW = { "你的openid" },
 <details>
 <summary>如何添加新的转发渠道？</summary>
 
-1. 在 `util_forward.lua` 中实现渠道发送函数；
+1. 在 `forward_rules.lua` 中实现渠道发送函数；
 2. 在 `sendByChannel()` 中添加 `channel` 判断分支；
 3. 在 `config.lua` 的 `FORWARD_RULES` 段补充配置示例。
 </details>
@@ -304,10 +332,10 @@ SMS,13800138000,这是一条测试短信
 log.info("signal", mobile.rsrp(), mobile.csq())
 
 -- 发送测试消息（经转发规则）
-util_forward.forwardMessage("#TEST_MESSAGE", "TEST")
+forward_rules.forwardMessage("#TEST_MESSAGE", "TEST")
 
 -- 查看设备标识
-log.info("device", util_mobile.getDeviceIdentityText())
+log.info("device", mobile_service.getDeviceIdentityText())
 ```
 </details>
 

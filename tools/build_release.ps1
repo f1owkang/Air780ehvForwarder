@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
     [switch]$AllowDirty
 )
@@ -51,8 +51,11 @@ if (-not $changelogVersion -or $changelogVersion.Matches[0].Groups[1].Value -ne 
 
 # 固件完整性: 若提供固件校验文件, 构建前先验证 .soc 哈希
 $firmwareDir = Join-Path $Root "firmware"
-$firmwareSoc = Join-Path $firmwareDir "LuatOS-SoC_V2050_Air780EHV_101.soc"
+$firmwareSoc = Join-Path $firmwareDir "LuatOS-SoC_V2058_Air780EHV_101.soc"
 $firmwareSums = Join-Path $firmwareDir "SHA256SUMS.txt"
+if (-not (Test-Path $firmwareSoc) -or -not (Test-Path $firmwareSums)) {
+    throw "缺少已验证的 V2058 固件或校验文件"
+}
 if ((Test-Path $firmwareSoc) -and (Test-Path $firmwareSums)) {
     $sumLine = Get-Content $firmwareSums | Select-Object -First 1
     if (-not ($sumLine -match '^([0-9a-fA-F]{64})\s+')) {
@@ -65,70 +68,64 @@ if ((Test-Path $firmwareSoc) -and (Test-Path $firmwareSums)) {
     }
 }
 
-$stage = Join-Path $env:TEMP "air780e_release_v$version"
 $dist = Join-Path $Root "dist"
-
-if (Test-Path $stage) {
-    Remove-Item -Recurse -Force $stage
-}
-New-Item -ItemType Directory -Path $stage | Out-Null
-
-foreach ($dir in @("script", "tools", "docs", "firmware")) {
-    $dirPath = Join-Path $Root $dir
-    if (Test-Path $dirPath) {
-        Copy-Item $dirPath (Join-Path $stage $dir) -Recurse
-    }
-}
-foreach ($file in @("README.md", "AGENTS.md", "LICENSE", ".gitignore")) {
-    Copy-Item (Join-Path $Root $file) $stage
-}
-
-# 安全边界: 真实配置和本地工具产物绝不能进入发布包
-if (Test-Path (Join-Path $stage "script\config.lua")) {
-    throw "发布包中检测到真实 script/config.lua"
-}
-if (Test-Path (Join-Path $stage ".mimosa")) {
-    throw "发布包中检测到 .mimosa"
-}
-
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 $zipPath = Join-Path $dist $zipName
-if (Test-Path $zipPath) {
-    Remove-Item -Force $zipPath
-}
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
+$tempZip = Join-Path $dist (".release-" + [Guid]::NewGuid().ToString("N") + ".zip")
 
-$sha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-"$sha  $zipName" | Set-Content (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
-
-# 用 .NET 读取 zip 条目, 避免依赖系统 tar
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
-try {
-    $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
-} finally {
-    $zip.Dispose()
+# 仅枚举发布所需类型，真实配置在读取文件内容前即被排除
+$entries = @("README.md", "AGENTS.md", "LICENSE", ".gitignore", "script/main.lua", "script/config.example.lua",
+    "firmware/README.md", "firmware/SHA256SUMS.txt", "firmware/LuatOS-SoC_V2058_Air780EHV_101.soc")
+$groups = @{
+    "script/bot" = "*.lua"; "script/core" = "*.lua"; "script/device" = "*.lua"
+    "script/forward" = "*.lua"; "script/net" = "*.lua"; "script/sms" = "*.lua"
+    "docs" = "*.md"; "tools" = "*"
 }
-if ($entryNames -contains "script/config.lua") {
-    throw "发布包中检测到真实 script/config.lua"
-}
-foreach ($requiredEntry in @("script/config.example.lua", "docs/发布说明.md", "tools/build_release.ps1")) {
-    if ($entryNames -notcontains $requiredEntry) {
-        throw "发布包缺少必需条目: $requiredEntry"
+foreach ($group in $groups.Keys) {
+    $files = Get-ChildItem -LiteralPath (Join-Path $Root $group) -File -Filter $groups[$group]
+    foreach ($file in $files) {
+        if ($file.Name -ieq "config.lua" -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        if ($group -eq "tools" -and $file.Name -notin @("README.md", "smoke_test.lua", "build_release.ps1")) { continue }
+        $entries += "$group/$($file.Name)"
     }
 }
-if ((Test-Path (Join-Path $Root "firmware")) -and ($entryNames -notcontains "firmware/LuatOS-SoC_V2050_Air780EHV_101.soc")) {
-    throw "发布包缺少固件 firmware/LuatOS-SoC_V2050_Air780EHV_101.soc"
-}
+$entries += "docs/Air780EHV硬件手册V1.1.pdf"
+$entries = @($entries | Sort-Object -Unique)
+$luaDuplicates = $entries | Where-Object { $_ -like "script/*.lua" } |
+    Group-Object { Split-Path $_ -Leaf } | Where-Object Count -gt 1
+if ($luaDuplicates) { throw "烧录目录包含同名 Lua 文件: $($luaDuplicates.Name)" }
 
-# 只保留当前版本发布包, 避免 dist 累积多个 zip
-Get-ChildItem $dist -Filter "Air780ehvForwarder_v*.zip" |
-    Where-Object { $_.FullName -ne $zipPath } |
-    Remove-Item -Force
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+try {
+    $zip = [IO.Compression.ZipFile]::Open($tempZip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($entry in $entries) {
+            $source = Get-Item -LiteralPath (Join-Path $Root $entry)
+            if ($source.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "发布源包含链接: $entry" }
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, $source.FullName, $entry, [IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    $zip = [IO.Compression.ZipFile]::OpenRead($tempZip)
+    try {
+        $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
+        if (Compare-Object $entries ($entryNames | Sort-Object)) { throw "发布包条目与预期不一致" }
+    } finally {
+        $zip.Dispose()
+    }
+    $sha = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLower()
+    Move-Item -LiteralPath $tempZip -Destination $zipPath -Force
+    "$sha  $zipName" | Set-Content (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
+} finally {
+    if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force }
+}
 
 Write-Host "发布包: $zipPath"
 Write-Host "版本: $version"
-Write-Host "大小: $((Get-Item $zipPath).Length) 字节"
+Write-Host "大小: $((Get-Item -LiteralPath $zipPath).Length) 字节"
 Write-Host "条目: $($entryNames.Count)"
 Write-Host "SHA256: $sha"
-Write-Host "真实 config.lua: 无(正常)"
