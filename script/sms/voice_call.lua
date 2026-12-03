@@ -1,8 +1,8 @@
--- 通话事件通知 (CC_IND -> util_notify)
--- 从 main.lua 拆出, 只负责来电/挂断事件组装, 不持有设备连接状态.
+-- 通话事件通知 (CC_IND -> notify_queue)
+-- 将来电和挂断事件转换为备用通知。
 
-local util_notify = require "util_notify"
-local util_log = require "util_log"
+local notify_queue = require "notify_queue"
+local log_redact = require "log_redact"
 
 local is_calling = false
 
@@ -27,10 +27,10 @@ sys.subscribe("CC_IND", function(status)
         is_calling = true
 
         local number = lastNumber()
-        log.info("cc_status", "INCOMINGCALL", "来电事件", util_log.maskNumber(number))
+        log.info("cc_status", "INCOMINGCALL", "来电事件", log_redact.maskNumber(number))
 
         -- 发送通知
-        util_notify.add({ "来电号码: " .. number, "来电时间: " .. os.date("%Y-%m-%d %H:%M:%S"), "#CALL #CALL_IN" })
+        notify_queue.add({ "来电号码: " .. number, "来电时间: " .. os.date("%Y-%m-%d %H:%M:%S"), "#CALL #CALL_IN" })
         return
     end
 
@@ -38,10 +38,10 @@ sys.subscribe("CC_IND", function(status)
         -- 挂断事件
         is_calling = false
         local number = lastNumber()
-        log.info("cc_status", "DISCONNECTED", "挂断事件", util_log.maskNumber(number))
+        log.info("cc_status", "DISCONNECTED", "挂断事件", log_redact.maskNumber(number))
 
         -- 发送通知
-        util_notify.add({ "来电号码: " .. number, "挂断时间: " .. os.date("%Y-%m-%d %H:%M:%S"), "#CALL #CALL_DISCONNECTED" })
+        notify_queue.add({ "来电号码: " .. number, "挂断时间: " .. os.date("%Y-%m-%d %H:%M:%S"), "#CALL #CALL_DISCONNECTED" })
         return
     end
 

@@ -1,15 +1,15 @@
 -- Qbot REST 客户端: token 获取/缓存, api.sgroup.qq.com 调用, 消息发送, 原生菜单
--- 从 util_qqbot 拆出; 只负责 HTTP 与富文本能力探测, 不持有 WebSocket/会话状态.
+-- 管理 REST 请求和富文本能力探测。
 
-local util_http = require "util_http"
-local util_qqbot_net = require "util_qqbot_net"
-local util_qqbot_text = require "util_qqbot_text"
+local http_client = require "http_client"
+local qqbot_net = require "qqbot_net"
+local qqbot_text = require "qqbot_text"
 
-local checkRestUrl = util_qqbot_net.checkRestUrl
-local checkGatewayUrl = util_qqbot_net.checkGatewayUrl
-local stripMd = util_qqbot_text.stripMd
+local checkRestUrl = qqbot_net.checkRestUrl
+local checkGatewayUrl = qqbot_net.checkGatewayUrl
+local stripMd = qqbot_text.stripMd
 
-local util_qqbot_api = {}
+local qqbot_api = {}
 
 local access_token = nil
 local token_expire_at = 0      -- os.time() 秒
@@ -17,12 +17,12 @@ local md_available = nil       -- markdown 可用性: nil=未测, true/false 本
 local kb_available = nil       -- 按钮键盘可用性: nil=未测, true/false 本次会话内有效
 
 --- 当前缓存的 access token (WebSocket IDENTIFY/RESUME 使用, 不触发网络请求)
-function util_qqbot_api.getCachedToken()
+function qqbot_api.getCachedToken()
     return access_token
 end
 
 --- 获取 access token (带缓存, 有效期剩余 120 秒内才重新请求)
-function util_qqbot_api.getToken()
+function qqbot_api.getToken()
     if access_token and os.time() < token_expire_at - 120 then
         return access_token
     end
@@ -34,18 +34,18 @@ function util_qqbot_api.getToken()
 
     local headers = { ["Content-Type"] = "application/json" }
     local body = json.encode({ appId = config.QQBOT_APPID, clientSecret = config.QQBOT_SECRET })
-    local code, _, resp = util_http.fetch(config.NETWORK_TIMEOUT_SHORT, "POST", url, headers, body)
+    local code, _, resp = http_client.fetch(config.NETWORK_TIMEOUT_SHORT, "POST", url, headers, body)
 
     if code ~= 200 or type(resp) ~= "string" or resp == "" then
         -- 不打印响应体: 极端情况下可能包含 access_token
-        log.error("util_qqbot_api", "获取 access token 失败", "code", code,
+        log.error("qqbot_api", "获取 access token 失败", "code", code,
             "resp_len", type(resp) == "string" and #resp or type(resp))
         return nil
     end
 
     local ok, data = pcall(json.decode, resp)
     if not ok or type(data) ~= "table" or type(data.access_token) ~= "string" or data.access_token == "" then
-        log.error("util_qqbot_api", "access token 响应异常", "resp_len", #resp,
+        log.error("qqbot_api", "access token 响应异常", "resp_len", #resp,
             "access_token_type", type(type(data) == "table" and data.access_token or nil))
         return nil
     end
@@ -56,20 +56,20 @@ function util_qqbot_api.getToken()
     end
     access_token = data.access_token
     token_expire_at = os.time() + expires
-    log.info("util_qqbot_api", "access token 已更新, 有效期", expires .. "s")
+    log.info("qqbot_api", "access token 已更新, 有效期", expires .. "s")
     return access_token
 end
 
 --- 调用 api.sgroup.qq.com 接口 (自动携带鉴权, 401 时刷新 token 重试一次)
-function util_qqbot_api.qqApi(method, path, body_table)
+function qqbot_api.qqApi(method, path, body_table)
     local url = "https://api.sgroup.qq.com" .. path
     if not checkRestUrl(url) then
-        log.error("util_qqbot_api", "URL 校验失败, 拒绝请求", url)
+        log.error("qqbot_api", "URL 校验失败, 拒绝请求", url)
         return nil
     end
 
     for attempt = 1, 2 do
-        local token = util_qqbot_api.getToken()
+        local token = qqbot_api.getToken()
         if not token then
             return nil
         end
@@ -78,9 +78,9 @@ function util_qqbot_api.qqApi(method, path, body_table)
             ["Authorization"] = "QQBot " .. token,
         }
         local body = body_table and json.encode(body_table) or nil
-        local code, _, resp = util_http.fetch(config.NETWORK_TIMEOUT_SHORT, method, url, headers, body)
+        local code, _, resp = http_client.fetch(config.NETWORK_TIMEOUT_SHORT, method, url, headers, body)
         if code == 401 and attempt == 1 then
-            log.warn("util_qqbot_api", "token 失效, 刷新后重试")
+            log.warn("qqbot_api", "token 失效, 刷新后重试")
             access_token = nil
         else
             return code, resp
@@ -89,18 +89,18 @@ function util_qqbot_api.qqApi(method, path, body_table)
 end
 
 --- 获取 wss 网关地址 (校验合法后才允许连接)
-function util_qqbot_api.getGateway()
-    local code, resp = util_qqbot_api.qqApi("GET", "/gateway")
+function qqbot_api.getGateway()
+    local code, resp = qqbot_api.qqApi("GET", "/gateway")
     if code ~= 200 or type(resp) ~= "string" or resp == "" then
-        log.error("util_qqbot_api", "获取网关地址失败", "code", code, "resp", resp)
+        log.error("qqbot_api", "获取网关地址失败", "code", code, "resp", resp)
         return nil
     end
     local ok, data = pcall(json.decode, resp)
     if not ok or type(data) ~= "table" or not checkGatewayUrl(data.url) then
-        log.error("util_qqbot_api", "网关地址校验失败, 拒绝连接", resp)
+        log.error("qqbot_api", "网关地址校验失败, 拒绝连接", resp)
         return nil
     end
-    log.info("util_qqbot_api", "网关地址", data.url)
+    log.info("qqbot_api", "网关地址", data.url)
     return data.url
 end
 
@@ -111,7 +111,7 @@ local function isCapabilityError(code)
 end
 
 --- 发送消息 (被动/主动通用): markdown -> 按钮键盘逐级降级 (md+按钮 -> 纯md -> 纯文本), 失败自动记住
-function util_qqbot_api.postMessage(path, content, msg_id, seq, keyboard, event_id)
+function qqbot_api.postMessage(path, content, msg_id, seq, keyboard, event_id)
     local function trySend(with_md, with_kb, text)
         text = text or content
         local b = {}
@@ -131,7 +131,7 @@ function util_qqbot_api.postMessage(path, content, msg_id, seq, keyboard, event_
         elseif event_id then
             b.event_id = event_id
         end
-        local code, resp = util_qqbot_api.qqApi("POST", path, b)
+        local code, resp = qqbot_api.qqApi("POST", path, b)
         local ok = type(code) == "number" and code >= 200 and code < 300
         return ok, code, resp
     end
@@ -149,7 +149,7 @@ function util_qqbot_api.postMessage(path, content, msg_id, seq, keyboard, event_
             md_available, kb_available = true, true
             return code, resp
         end
-        log.warn("util_qqbot_api", "markdown+按钮发送失败, 去掉按钮重试", "code", code, "resp", resp)
+        log.warn("qqbot_api", "markdown+按钮发送失败, 去掉按钮重试", "code", code, "resp", resp)
         if isCapabilityError(code) then
             kb_available = false
         end
@@ -162,7 +162,7 @@ function util_qqbot_api.postMessage(path, content, msg_id, seq, keyboard, event_
             md_available = true
             return code, resp
         end
-        log.warn("util_qqbot_api", "markdown 发送失败, 回退纯文本", "code", code, "resp", resp)
+        log.warn("qqbot_api", "markdown 发送失败, 回退纯文本", "code", code, "resp", resp)
         if isCapabilityError(code) then
             md_available = false
         end
@@ -174,7 +174,7 @@ function util_qqbot_api.postMessage(path, content, msg_id, seq, keyboard, event_
 end
 
 --- 同步原生菜单 (单聊窗口底部的官方按钮, PUT /v2/menu, 全局生效, 幂等可重复调用)
-function util_qqbot_api.syncMenu()
+function qqbot_api.syncMenu()
     local menu = {
         items = {
             { type = "send_message", name = "状态", send_message = "状态" },
@@ -189,17 +189,17 @@ function util_qqbot_api.syncMenu()
             } },
         },
     }
-    local code, resp = util_qqbot_api.qqApi("PUT", "/v2/menu", { menu = menu })
+    local code, resp = qqbot_api.qqApi("PUT", "/v2/menu", { menu = menu })
     if type(code) == "number" and code >= 200 and code < 300 then
-        log.info("util_qqbot_api", "原生菜单已同步", resp)
+        log.info("qqbot_api", "原生菜单已同步", resp)
     else
-        log.warn("util_qqbot_api", "原生菜单同步失败", "code", code, "resp", resp)
+        log.warn("qqbot_api", "原生菜单同步失败", "code", code, "resp", resp)
     end
 end
 
 --- 新会话/重连后重新探测富文本能力
-function util_qqbot_api.resetCapabilities()
+function qqbot_api.resetCapabilities()
     md_available, kb_available = nil, nil
 end
 
-return util_qqbot_api
+return qqbot_api

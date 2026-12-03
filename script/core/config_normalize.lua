@@ -1,7 +1,7 @@
 -- 配置归一化: 对关键数值/布尔/引脚字段做类型与范围兜底
 -- 目的: 旧配置缺字段或误填类型时, 不在任务/定时器里出现 nil/string 比较错误.
 
-local util_config = {}
+local config_normalize = {}
 
 -- { key, default, min } ; 数值 < min 时回退 default
 local NUMERIC = {
@@ -66,7 +66,7 @@ local TABLE_DEFAULTS = {
 --- 归一化配置表 (就地修改并返回)
 -- @param cfg config 表
 -- @return table 归一化后的 config
-function util_config.normalize(cfg)
+function config_normalize.normalize(cfg)
     if type(cfg) ~= "table" then
         return cfg
     end
@@ -76,7 +76,7 @@ function util_config.normalize(cfg)
         local v = cfg[key]
         if type(v) ~= "number" or v < min then
             if v ~= nil then
-                log.warn("util_config", "配置值无效, 使用默认值", key, v, default)
+                log.warn("config_normalize", "配置值无效, 使用默认值", key, v, default)
             end
             cfg[key] = default
         end
@@ -85,7 +85,7 @@ function util_config.normalize(cfg)
     for _, key in ipairs(BOOLEAN) do
         local v = cfg[key]
         if v ~= nil and type(v) ~= "boolean" then
-            log.warn("util_config", "布尔配置类型错误, 按 false 处理", key, v)
+            log.warn("config_normalize", "布尔配置类型错误, 按 false 处理", key, v)
             cfg[key] = false
         end
     end
@@ -93,7 +93,7 @@ function util_config.normalize(cfg)
     for _, key in ipairs(PIN_KEYS) do
         local v = cfg[key]
         if v ~= nil and v ~= false and type(v) ~= "number" then
-            log.warn("util_config", "引脚配置类型错误, 按未配置处理", key, v)
+            log.warn("config_normalize", "引脚配置类型错误, 按未配置处理", key, v)
             cfg[key] = nil
         end
     end
@@ -104,7 +104,7 @@ function util_config.normalize(cfg)
             cfg[key] = default
         elseif type(v) ~= "string" then
             local shown = SENSITIVE_STRING_KEYS[key] and "[已隐藏]" or v
-            log.warn("util_config", "字符串配置类型错误, 使用默认值", key, shown, default)
+            log.warn("config_normalize", "字符串配置类型错误, 使用默认值", key, shown, default)
             cfg[key] = default
         end
     end
@@ -114,7 +114,7 @@ function util_config.normalize(cfg)
 
     for key in pairs(TABLE_DEFAULTS) do
         if type(cfg[key]) ~= "table" then
-            log.warn("util_config", "表配置类型错误, 使用空表", key, type(cfg[key]))
+            log.warn("config_normalize", "表配置类型错误, 使用空表", key, type(cfg[key]))
             cfg[key] = {}
         end
     end
@@ -122,4 +122,4 @@ function util_config.normalize(cfg)
     return cfg
 end
 
-return util_config
+return config_normalize

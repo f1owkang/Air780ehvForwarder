@@ -124,6 +124,12 @@ return {
         -- "你的openid",
     },
 
+    -- Telegram BotFather 签发的 token；留空禁用 Telegram
+    TGBOT_TOKEN = "",
+    -- 允许私聊管理配置的 Telegram 用户数字 ID，建议使用字符串
+    -- 空表仅禁用指令轮询，仍可使用 telegram 转发渠道
+    TGBOT_ADMIN_IDS = {},
+
     -- ==================== 3. 短信控制安全 ====================
     -- 允许触发 "SMS,号码,内容" 短信控制指令的管理员号码白名单
     -- 空表 = 全部拒绝; 首次触发时串口日志会打印发件号码, 复制进来即可
@@ -133,10 +139,12 @@ return {
 
     -- ==================== 4. 转发规则 ====================
     -- 每条规则 = channel + 匹配字段(keyword/regular 二选一) + 渠道专属字段
-    -- channel: wecom / feishu / dingding / custom_post / email / qq
+    -- channel: wecom / feishu / dingding / custom_post / email / qq / telegram / pushplus
     -- keyword: 关键词部分匹配, 不区分大小写, "all" 匹配所有消息
     -- regular: Lua 正则模式匹配, 区分大小写 (与 keyword 二选一)
     FORWARD_RULES = {
+        -- { channel = "telegram", keyword = "all", chat_id = "-1001234567890" },
+        -- { channel = "pushplus", keyword = "all", token = "your-pushplus-token", title = "短信转发通知", topic = "" },
         {
             channel = "wecom",
             keyword = "all",
@@ -169,7 +177,7 @@ return {
 
     -- ==================== 5. 备用通知 ====================
     -- 转发规则全部失败/无规则时的兜底渠道, 留空 = 不启用
-    -- 自动挑选第一个已配置的渠道 (feishu -> dingtalk -> wecom -> custom_post); 全部留空则不做备用重试
+    -- 自动挑选第一个已配置的渠道 (feishu -> dingtalk -> wecom -> custom_post -> pushplus)
     FEISHU_WEBHOOK = "",
     FEISHU_SECRET = "",                      -- 可选, 飞书签名
     WECOM_WEBHOOK = "",
@@ -178,4 +186,7 @@ return {
     CUSTOM_POST_URL = "",
     CUSTOM_POST_CONTENT_TYPE = "application/x-www-form-urlencoded",
     CUSTOM_POST_BODY_TABLE = nil,            -- 例: { title = "通知", desp = "{msg}" }
+    PUSHPLUS_TOKEN = "",
+    PUSHPLUS_TITLE = "短信转发通知",
+    PUSHPLUS_TOPIC = "",                    -- 可选，群组编码
 }

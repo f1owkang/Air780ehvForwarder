@@ -1,22 +1,22 @@
 -- Qbot 消息视图构造 (状态卡片/规则列表/欢迎文案)
--- 从 util_qqbot 拆出; 只负责拼装文本, 不持有连接状态.
 
-local util_mobile = require "util_mobile"
-local util_location = require "util_location"
-local util_forward = require "util_forward"
-local util_sms_store = require "util_sms_store"
-local util_qqbot_text = require "util_qqbot_text"
+local mobile_service = require "mobile_service"
+local cell_location = require "cell_location"
+local forward_rules = require "forward_rules"
+local sms_store = require "sms_store"
+local qqbot_text = require "qqbot_text"
+local http_client = require "http_client"
 
-local mdBold = util_qqbot_text.mdBold
-local mdCode = util_qqbot_text.mdCode
-local mdLink = util_qqbot_text.mdLink
-local maskNumber = util_qqbot_text.maskNumber
+local mdBold = qqbot_text.mdBold
+local mdCode = qqbot_text.mdCode
+local mdLink = qqbot_text.mdLink
+local maskNumber = qqbot_text.maskNumber
 
-local util_qqbot_view = {}
+local qqbot_view = {}
 
 --- 综合状态卡片: 合并原 信号/设备/定位/时间 指令, 一屏全览 (加粗标签排版, 不用装饰 emoji)
 -- @param state 当前 Qbot 连接状态文本
-function util_qqbot_view.buildStatus(state)
+function qqbot_view.buildStatus(state)
     local lines = { mdBold("设备状态"), "" }
 
     -- 信号
@@ -42,7 +42,7 @@ function util_qqbot_view.buildStatus(state)
     end
 
     -- 供电电压 (低电时状态卡片可见, 配合 main.lua 的周期告警)
-    local volt = util_mobile.getVoltage()
+    local volt = mobile_service.getVoltage()
     if volt then
         local volt_text = string.format("%.2f V", volt / 1000)
         if volt < (config.BAT_LOW_MV or 3500) then
@@ -52,8 +52,8 @@ function util_qqbot_view.buildStatus(state)
     end
 
     -- 网络
-    local oper = util_mobile.getOper(true)
-    lines[#lines + 1] = mdBold("网络") .. "　" .. util_mobile.status() .. " · " .. (oper ~= "" and oper or "未知运营商")
+    local oper = mobile_service.getOper(true)
+    lines[#lines + 1] = mdBold("网络") .. "　" .. mobile_service.status() .. " · " .. (oper ~= "" and oper or "未知运营商")
 
     -- 时间与开机时长
     local synced = os.time() > 1714500000
@@ -62,13 +62,13 @@ function util_qqbot_view.buildStatus(state)
         .. " · 开机 " .. string.format("%02d:%02d:%02d", math.floor(sec / 3600), math.floor((sec % 3600) / 60), sec % 60)
 
     -- 定位 (后台周期刷新的缓存)
-    local _, _, map_link = util_location.get()
+    local _, _, map_link = cell_location.get()
     lines[#lines + 1] = mdBold("定位") .. "　" .. (map_link ~= "" and mdLink("查看地图", map_link) or "暂无（开机定位可能尚未完成）")
 
     -- 设备标识 (打码展示)
-    local ids = util_mobile.getDeviceIdentifiers()
+    local ids = mobile_service.getDeviceIdentifiers()
     local imei = type(ids.imei) == "string" and (ids.imei:sub(1, 6) .. "***") or "未知"
-    local number = util_mobile.getLocalNumber(2)
+    local number = mobile_service.getLocalNumber(2)
     if not number or number == "" then
         local fallback = config.FALLBACK_LOCAL_NUMBER
         number = (type(fallback) == "string" and fallback ~= "") and fallback or nil
@@ -77,15 +77,15 @@ function util_qqbot_view.buildStatus(state)
 
     -- 运行概况
     lines[#lines + 1] = mdBold("运行") .. "　内存 " .. string.format("%.1f", collectgarbage("count")) .. " KB"
-        .. " · 规则 " .. #(util_forward.getRules() or {}) .. " 条 · 短信缓存 " .. util_sms_store.count() .. " 条"
+        .. " · 规则 " .. #(forward_rules.getRules() or {}) .. " 条 · 短信缓存 " .. sms_store.count() .. " 条"
     lines[#lines + 1] = mdBold("Qbot") .. "　" .. state
 
     return table.concat(lines, "\n")
 end
 
 --- 转发规则列表 (目标地址/标识打码), 与状态卡片同款加粗标签排版
-function util_qqbot_view.buildRulesList()
-    local rules = util_forward.getRules() or {}
+function qqbot_view.buildRulesList()
+    local rules = forward_rules.getRules() or {}
     if #rules == 0 then
         return table.concat({
             mdBold("转发规则") .. "（0 条）",
@@ -99,7 +99,7 @@ function util_qqbot_view.buildRulesList()
             or (r.keyword and ("关键词：" .. tostring(r.keyword)) or "全部短信")
         local target = ""
         if type(r.webhook) == "string" then
-            target = r.webhook:match("^https?://([^/]+)") or ""
+            target = http_client.maskUrl(r.webhook)
         elseif type(r.openid) == "string" then
             target = "QQ " .. r.openid:sub(1, 6) .. "***"
         elseif type(r.group_openid) == "string" then
@@ -115,7 +115,7 @@ function util_qqbot_view.buildRulesList()
 end
 
 --- 欢迎引导文案 (含 openid 与配置方法), 与指令菜单同款加粗标签排版
-function util_qqbot_view.buildWelcomeText(openid)
+function qqbot_view.buildWelcomeText(openid)
     return table.concat({
         mdBold("欢迎使用 Air780EHV 短信转发器"),
         "",
@@ -125,4 +125,4 @@ function util_qqbot_view.buildWelcomeText(openid)
     }, "\n")
 end
 
-return util_qqbot_view
+return qqbot_view

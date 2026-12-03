@@ -1,10 +1,10 @@
 -- 最近短信环形缓存 (fskv 持久化, 断电不丢失)
 -- 供 Qbot 等交互通道查询最近收到的短信
 
-local util_text = require "util_text"
-local util_log = require "util_log"
+local text_utf8 = require "text_utf8"
+local log_redact = require "log_redact"
 
-local util_sms_store = {}
+local sms_store = {}
 
 local MAX_COUNT = 20            -- 环形容量(条)
 local MAX_CONTENT_BYTES = 300   -- 单条内容截断长度(字节)
@@ -25,7 +25,7 @@ end
 -- @param sender 发件号码
 -- @param content 短信内容
 -- @param time 接收时间文本
-function util_sms_store.save(sender, content, time)
+function sms_store.save(sender, content, time)
     if type(content) ~= "string" or content == "" then
         return
     end
@@ -44,20 +44,20 @@ function util_sms_store.save(sender, content, time)
         fskv.set("sms_recent_total", total)
         fskv.set("sms_recent_" .. idx, json.encode({
             sender = tostring(sender or ""),
-            content = util_text.utf8Sub(content, MAX_CONTENT_BYTES),
+            content = text_utf8.utf8Sub(content, MAX_CONTENT_BYTES),
             time = tostring(time or ""),
         }))
-        log.debug("util_sms_store", "缓存短信", idx .. "/" .. total,
-            util_log.maskNumber(tostring(sender or "")))
+        log.debug("sms_store", "缓存短信", idx .. "/" .. total,
+            log_redact.maskNumber(tostring(sender or "")))
     end)
     if not ok then
-        log.error("util_sms_store", "缓存短信失败(不影响转发)", err)
+        log.error("sms_store", "缓存短信失败(不影响转发)", err)
     end
 end
 
 --- 取最近 n 条短信 (新→旧)
 -- @return table 数组, 元素为 {sender, content, time}
-function util_sms_store.recent(n)
+function sms_store.recent(n)
     if type(n) ~= "number" then
         n = tonumber(n) or 5
     end
@@ -82,7 +82,7 @@ function util_sms_store.recent(n)
 end
 
 --- 已缓存条数
-function util_sms_store.count()
+function sms_store.count()
     return kvNumber("sms_recent_total", 0)
 end
 
@@ -92,8 +92,8 @@ local function mdBold(s)
     return config.QQBOT_MARKDOWN and ("**" .. s .. "**") or s
 end
 
-function util_sms_store.recentText(n)
-    local list = util_sms_store.recent(n)
+function sms_store.recentText(n)
+    local list = sms_store.recent(n)
     if #list == 0 then
         return mdBold("最近短信") .. "（0 条）\n\n暂无短信记录"
     end
@@ -105,4 +105,4 @@ function util_sms_store.recentText(n)
     return table.concat(parts, "\n\n")
 end
 
-return util_sms_store
+return sms_store

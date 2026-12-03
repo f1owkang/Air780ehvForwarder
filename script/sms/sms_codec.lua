@@ -1,7 +1,7 @@
 -- 短信文本编码修复: 检测非法 UTF-8, 尝试按 GB2312 转码
--- 从 main.lua 拆出; 所有 iconv 调用均有 pcall 保护, 缺失 iconv 时返回原文.
+-- iconv 不可用或转码失败时保留原文。
 
-local util_sms_codec = {}
+local sms_codec = {}
 
 --- 尝试 GBK/GB2312 转码 (iconv 缺失/异常时返回原文)
 local function tryGbkConvert(content)
@@ -29,7 +29,7 @@ end
 --- 快速校验是否为合法 UTF-8, 不合法则尝试转码
 -- @param content 原始短信正文
 -- @return string 修复后的正文 (失败时原文)
-function util_sms_codec.fix(content)
+function sms_codec.fix(content)
     if type(content) ~= "string" or content == "" then
         return content
     end
@@ -57,4 +57,4 @@ function util_sms_codec.fix(content)
     return content
 end
 
-return util_sms_codec
+return sms_codec

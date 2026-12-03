@@ -1,10 +1,11 @@
 
-local util_http = require "util_http"
-local util_log = require "util_log"
-local util_webhook = require "util_webhook"
+local http_client = require "http_client"
+local log_redact = require "log_redact"
+local webhook_sign = require "webhook_sign"
+local pushplus_client = require "pushplus_client"
 
---- 日志脱敏: 复用 util_http 的实现
-local maskUrl = util_http.maskUrl
+--- 日志脱敏: 复用 http_client 的实现
+local maskUrl = http_client.maskUrl
 
 --- 深拷贝配置表, 避免 {msg} 占位符替换污染原始配置
 local function copyTable(v)
@@ -33,11 +34,11 @@ return {
     -- 发送到 custom_post
     ["custom_post"] = function(msg)
         if config.CUSTOM_POST_URL == nil or config.CUSTOM_POST_URL == "" then
-            log.error("util_notify", "未配置 `config.CUSTOM_POST_URL`")
+            log.error("notify_queue", "未配置 `config.CUSTOM_POST_URL`")
             return
         end
         if type(config.CUSTOM_POST_BODY_TABLE) ~= "table" then
-            log.warn("util_notify", "未配置 `config.CUSTOM_POST_BODY_TABLE`, 使用默认消息体")
+            log.warn("notify_queue", "未配置 `config.CUSTOM_POST_BODY_TABLE`, 使用默认消息体")
         end
 
         local ctype = type(config.CUSTOM_POST_CONTENT_TYPE) == "string"
@@ -68,13 +69,13 @@ return {
             body = urlencodeTab(body)
         end
 
-        log.info("util_notify", "POST", maskUrl(config.CUSTOM_POST_URL), ctype, "消息长度", #msg)
-        local code, headers, response = util_http.fetch(nil, "POST", config.CUSTOM_POST_URL, header, body)
+        log.info("notify_queue", "POST", maskUrl(config.CUSTOM_POST_URL), ctype, "消息长度", #msg)
+        local code, headers, response = http_client.fetch(nil, "POST", config.CUSTOM_POST_URL, header, body)
 
         if code and code >= 200 and code < 300 then
-            log.info("util_notify", "custom_post发送成功", "状态码", code)
+            log.info("notify_queue", "custom_post发送成功", "状态码", code)
         else
-            log.error("util_notify", "custom_post发送失败", "状态码", code, "响应", response)
+            log.error("notify_queue", "custom_post发送失败", "状态码", code, "响应", response)
         end
 
         return code, headers, response
@@ -82,7 +83,7 @@ return {
         -- 发送到 dingtalk
     ["dingtalk"] = function(msg)
         if config.DINGTALK_WEBHOOK == nil or config.DINGTALK_WEBHOOK == "" then
-            log.error("util_notify", "未配置 `config.DINGTALK_WEBHOOK`")
+            log.error("notify_queue", "未配置 `config.DINGTALK_WEBHOOK`")
             return
         end
 
@@ -96,14 +97,14 @@ return {
 
             while retry_count < max_retries and not sync_success do
                 if os.time() < 1714500000 then
-                    log.info("util_notify", "时间同步中", "重试次数", retry_count + 1)
+                    log.info("notify_queue", "时间同步中", "重试次数", retry_count + 1)
                     socket.sntp()
                     sync_success = sys.waitUntil("NTP_UPDATE", 1000 * 15)
 
                     if not sync_success then
                         retry_count = retry_count + 1
                         if retry_count < max_retries then
-                            log.warn("util_notify", "时间同步失败，等待重试", retry_count, "/", max_retries)
+                            log.warn("notify_queue", "时间同步失败，等待重试", retry_count, "/", max_retries)
                             sys.wait(5000)  -- 等待5秒后重试
                         end
                     end
@@ -114,10 +115,10 @@ return {
             end
 
             if not sync_success then
-                log.error("util_notify", "时间同步失败，已达到最大重试次数", max_retries)
+                log.error("notify_queue", "时间同步失败，已达到最大重试次数", max_retries)
                 -- 继续执行，但可能会签名失败
             end
-            local timestamp, sign = util_webhook.dingtalkSign(config.DINGTALK_SECRET)
+            local timestamp, sign = webhook_sign.dingtalkSign(config.DINGTALK_SECRET)
             local sep = url:find("?", 1, true) and "&" or "?"
             url = url .. sep .. "timestamp=" .. timestamp .. "&sign=" .. sign
         end
@@ -126,31 +127,31 @@ return {
         local body = { msgtype = "text", text = { content = msg } }
         body = json.encode(body)
 
-        log.info("util_notify", "POST", maskUrl(url))
-        local res_code, res_headers, res_body = util_http.fetch(nil, "POST", url, header, body)
+        log.info("notify_queue", "POST", maskUrl(url))
+        local res_code, res_headers, res_body = http_client.fetch(nil, "POST", url, header, body)
 
         -- 处理响应
         -- https://open.dingtalk.com/document/orgapp/custom-robots-send-group-messages
-        local api_code = util_http.errorCode(res_body)
+        local api_code = http_client.errorCode(res_body)
         if api_code and api_code ~= 0 then
             if api_code == 310000 then
                 socket.sntp()
             end
-            log.error("util_notify", "钉钉发送失败(errcode)", api_code, res_body)
+            log.error("notify_queue", "钉钉发送失败(errcode)", api_code, res_body)
             return 500, res_headers, res_body
         end
         return res_code, res_headers, res_body
     end,
     -- 发送到 feishu
     ["feishu"] = function(msg)
-        log.info("util_notify", "飞书通知开始", "消息内容", util_log.sms(msg))
+        log.info("notify_queue", "飞书通知开始", "消息内容", log_redact.sms(msg))
 
         if config.FEISHU_WEBHOOK == nil or config.FEISHU_WEBHOOK == "" then
-            log.error("util_notify", "未配置 `config.FEISHU_WEBHOOK`")
+            log.error("notify_queue", "未配置 `config.FEISHU_WEBHOOK`")
             return
         end
 
-        log.info("util_notify", "飞书Webhook配置", maskUrl(config.FEISHU_WEBHOOK))
+        log.info("notify_queue", "飞书Webhook配置", maskUrl(config.FEISHU_WEBHOOK))
 
         local url = config.FEISHU_WEBHOOK
         local header = { ["Content-Type"] = "application/json; charset=utf-8" }
@@ -158,53 +159,56 @@ return {
 
         -- 如果配置了密钥，需要签名
         if type(config.FEISHU_SECRET) == "string" and config.FEISHU_SECRET ~= "" then
-            local timestamp, sign = util_webhook.feishuSign(config.FEISHU_SECRET)
+            local timestamp, sign = webhook_sign.feishuSign(config.FEISHU_SECRET)
             -- 将timestamp和sign添加到请求体中
             body.timestamp = timestamp
             body.sign = sign
 
-            log.info("util_notify", "飞书签名配置", "timestamp", timestamp)
+            log.info("notify_queue", "飞书签名配置", "timestamp", timestamp)
         end
 
         local body_json = json.encode(body)
-        log.info("util_notify", "飞书请求体长度", #body_json)
+        log.info("notify_queue", "飞书请求体长度", #body_json)
 
-        local res_code, res_headers, res_body = util_http.fetch(nil, "POST", url, header, body_json)
+        local res_code, res_headers, res_body = http_client.fetch(nil, "POST", url, header, body_json)
 
         -- 飞书 HTTP 200 但业务 code 非 0 也算失败 (签名错误/频控/权限等)
-        local api_code = util_http.errorCode(res_body)
+        local api_code = http_client.errorCode(res_body)
         if api_code and api_code ~= 0 then
-            log.error("util_notify", "飞书发送失败(code)", api_code, res_body)
+            log.error("notify_queue", "飞书发送失败(code)", api_code, res_body)
             return 500, res_headers, res_body
         end
 
-        log.info("util_notify", "飞书响应", "状态码", res_code, "响应体", res_body)
+        log.info("notify_queue", "飞书响应", "状态码", res_code, "响应体", res_body)
         return res_code, res_headers, res_body
     end,
     -- 发送到 wecom
     ["wecom"] = function(msg)
         if config.WECOM_WEBHOOK == nil or config.WECOM_WEBHOOK == "" then
-            log.error("util_notify", "未配置 `config.WECOM_WEBHOOK`")
+            log.error("notify_queue", "未配置 `config.WECOM_WEBHOOK`")
             return
         end
 
         local header = { ["Content-Type"] = "application/json; charset=utf-8" }
         local body = { msgtype = "text", text = { content = msg } }
 
-        log.info("util_notify", "POST", maskUrl(config.WECOM_WEBHOOK))
-        local res_code, res_headers, res_body = util_http.fetch(nil, "POST", config.WECOM_WEBHOOK, header, json.encode(body))
+        log.info("notify_queue", "POST", maskUrl(config.WECOM_WEBHOOK))
+        local res_code, res_headers, res_body = http_client.fetch(nil, "POST", config.WECOM_WEBHOOK, header, json.encode(body))
 
         -- 处理响应
         -- https://developer.work.weixin.qq.com/document/path/90313
-        local api_code = util_http.errorCode(res_body)
+        local api_code = http_client.errorCode(res_body)
         if api_code and api_code ~= 0 then
-            log.error("util_notify", "企业微信发送失败(errcode)", api_code, res_body)
+            log.error("notify_queue", "企业微信发送失败(errcode)", api_code, res_body)
             return 500, res_headers, res_body
         end
         return res_code, res_headers, res_body
     end,
         
     
+    ["pushplus"] = function(msg)
+        return pushplus_client.send(msg, config.PUSHPLUS_TOKEN, config.PUSHPLUS_TITLE, config.PUSHPLUS_TOPIC)
+    end,
     -- 发送到 serial
     ["serial"] = function(msg)
         if type(msg) ~= "string" then
@@ -212,9 +216,9 @@ return {
         end
         local ok = uart.write(1, msg)
         if ok then
-            log.info("util_notify", "serial", "消息已转发到串口")
+            log.info("notify_queue", "serial", "消息已转发到串口")
         else
-            log.error("util_notify", "serial", "串口发送失败, 请确认 ROLE=SLAVE 且 UART1 已初始化")
+            log.error("notify_queue", "serial", "串口发送失败, 请确认 ROLE=SLAVE 且 UART1 已初始化")
         end
         sys.wait(1000)
         return ok and 200 or 500

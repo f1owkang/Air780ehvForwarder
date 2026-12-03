@@ -1,19 +1,20 @@
 -- Qbot 指令系统: 表驱动指令、帮助菜单生成、指令分发
--- 从 util_qqbot 拆出; 状态通过 setStateProvider 注入, 便于独立测试.
+-- 连接状态由 setStateProvider 提供。
 
-local util_sms_store = require "util_sms_store"
-local util_forward = require "util_forward"
-local util_mobile = require "util_mobile"
-local util_qqbot_text = require "util_qqbot_text"
-local util_qqbot_view = require "util_qqbot_view"
+local sms_store = require "sms_store"
+local forward_rules = require "forward_rules"
+local mobile_service = require "mobile_service"
+local qqbot_text = require "qqbot_text"
+local qqbot_view = require "qqbot_view"
+local runtime_config = require "runtime_config"
 
-local mdBold = util_qqbot_text.mdBold
-local strWidth = util_qqbot_text.strWidth
-local padWidth = util_qqbot_text.padWidth
-local utf8Sub = util_qqbot_text.utf8Sub
-local normalizeInput = util_qqbot_text.normalizeInput
+local mdBold = qqbot_text.mdBold
+local strWidth = qqbot_text.strWidth
+local padWidth = qqbot_text.padWidth
+local utf8Sub = qqbot_text.utf8Sub
+local normalizeInput = qqbot_text.normalizeInput
 
-local util_qqbot_cmd = {}
+local qqbot_cmd = {}
 
 -- openid -> { action, expire } 危险指令二次确认 (mcu.ticks 毫秒)
 local pending_confirm = {}
@@ -27,25 +28,25 @@ local function cleanupPending(now)
     end
 end
 
--- 当前 Qbot 连接状态由 util_qqbot 注入 (默认 OFFLINE)
+-- 当前 Qbot 连接状态由 qqbot 注入 (默认 OFFLINE)
 local state_provider = function() return "OFFLINE" end
 
---- 注入连接状态提供者 (util_qqbot 在状态变量定义后调用)
-function util_qqbot_cmd.setStateProvider(fn)
+--- 注入连接状态提供者 (qqbot 在状态变量定义后调用)
+function qqbot_cmd.setStateProvider(fn)
     if type(fn) == "function" then
         state_provider = fn
     end
 end
 
 local function buildStatus()
-    return util_qqbot_view.buildStatus(state_provider())
+    return qqbot_view.buildStatus(state_provider())
 end
 
-local buildRulesList = util_qqbot_view.buildRulesList
+local buildRulesList = qqbot_view.buildRulesList
 
 local function cmdRecentSms(arg)
     local n = tonumber(arg) or 5
-    return util_sms_store.recentText(n)
+    return sms_store.recentText(n)
 end
 
 local function cmdSendSms(arg)
@@ -54,12 +55,12 @@ local function cmdSendSms(arg)
         return "用法：发短信 号码 内容\n示例：发短信 13800138000 你好"
     end
     local ok = sms.send(num, text)
-    log.info("util_qqbot_cmd", "指令发短信", num, ok)
+    log.info("qqbot_cmd", "指令发短信", num, ok)
     return (ok and "✅ 已提交发送：" or "❌ 发送失败：") .. num
 end
 
 local function cmdTest()
-    local ok = util_forward.forwardMessage("#QQBOT_TEST", "QQBOT")
+    local ok = forward_rules.forwardMessage("#QQBOT_TEST", "QQBOT")
     if ok then
         return "✅ 已触发测试转发（经转发规则发送）"
     end
@@ -67,12 +68,12 @@ local function cmdTest()
 end
 
 local function cmdReload()
-    util_forward.reloadRules()
-    return "✅ 已重新加载转发规则，当前 " .. #(util_forward.getRules() or {}) .. " 条"
+    forward_rules.reloadRules()
+    return "✅ 已重新加载转发规则，当前 " .. #(forward_rules.getRules() or {}) .. " 条"
 end
 
 local function cmdTraffic()
-    local ok = util_mobile.queryTraffic()
+    local ok = mobile_service.queryTraffic()
     if ok then
         return "已向运营商发送流量查询短信，回复将以短信到达并按规则转发"
     end
@@ -80,10 +81,10 @@ local function cmdTraffic()
 end
 
 local function cmdFlymode()
-    log.warn("util_qqbot_cmd", "指令触发飞行模式自愈")
-    local ok = util_mobile.flymodeCycle()
+    log.warn("qqbot_cmd", "指令触发飞行模式自愈")
+    local ok = mobile_service.flymodeCycle()
     return (ok and "✅ 飞行模式已执行，网络已恢复" or "⚠️ 飞行模式已执行，网络暂未就绪")
-        .. "\n网络状态：" .. util_mobile.status() .. "\nQbot 通道将自动重连"
+        .. "\n网络状态：" .. mobile_service.status() .. "\nQbot 通道将自动重连"
 end
 
 --- 构建按钮键盘: entries 为字符串或 { label, style } (style: 0=灰色线框, 1=蓝色线框), 每行最多 4 个
@@ -148,20 +149,38 @@ local function cmdConfirm(arg, ctx)
         return "无法确认操作者身份"
     end
     local p = pending_confirm[ctx.openid]
+    if p and p.action == "config" and not ctx.private then
+        return "请在私聊中确认配置修改"
+    end
     pending_confirm[ctx.openid] = nil
     if not p or mcu.ticks() > p.expire then
         return "没有待确认的操作"
     end
-    if p.action == "reboot" then
+    if p.action == "config" then
+        if not p.apply() then return "配置保存失败，当前设置未修改" end
+        forward_rules.reloadRules()
+        return "配置已保存并生效"
+    elseif p.action == "reboot" then
         -- 先回复再重启: 3 秒后请求 main.lua 的统一重启协程完成清理与复位
         -- (定时器回调里严禁 sys.wait, 只发事件)
         sys.timerStart(function()
-            log.warn("util_qqbot_cmd", "指令触发重启")
+            log.warn("qqbot_cmd", "指令触发重启")
             sys.publish("DEVICE_RESTART")
         end, 3000)
         return "✅ 已确认，设备 3 秒后重启…"
     end
     return "未知操作"
+end
+
+local function cmdConfig(arg, ctx)
+    if not ctx.private or not ctx.openid then return "请在私聊中管理配置" end
+    if arg == "" then return runtime_config.describe() end
+    local apply = runtime_config.prepare(arg)
+    if not apply then return "配置参数无效，发送「配置」查看用法和编号" end
+    local now = mcu.ticks()
+    cleanupPending(now)
+    pending_confirm[ctx.openid] = { action = "config", apply = apply, expire = now + 60000 }
+    return "待确认：配置 " .. arg .. "\n请在 60 秒内发送「确认」，或发送「取消」。"
 end
 
 local function cmdCancel(arg, ctx)
@@ -201,6 +220,7 @@ local COMMANDS = {
     { group = "短信", keys = { "发短信" }, desc = "设备代发：发短信 号码 内容", fn = cmdSendSms },
     { group = "短信", keys = { "测试", "test" }, desc = "触发一次测试转发", fn = cmdTest },
     { group = "控制", keys = { "重载规则", "reload" }, desc = "重新加载转发配置", fn = cmdReload },
+    { group = "控制", keys = { "配置" }, desc = "私聊查看和修改通知及转发配置", fn = cmdConfig },
     { group = "控制", keys = { "飞行模式", "flymode" }, desc = "开关一次（网络自愈）", fn = cmdFlymode },
     { group = "控制", keys = { "重启", "reboot" }, desc = "需二次确认，可取消", fn = cmdReboot },
     { keys = { "确认", "confirm" }, desc = "", hidden = true, fn = cmdConfirm },
@@ -250,7 +270,7 @@ buildHelp = function()
 end
 
 --- 指令入口: 归一化后查表分发, 返回回复文本 (异常与未知指令均返回提示)
-function util_qqbot_cmd.handleCommand(raw, ctx)
+function qqbot_cmd.handleCommand(raw, ctx)
     local s = normalizeInput(raw)
     if s == "" then
         return buildHelp()
@@ -280,7 +300,7 @@ function util_qqbot_cmd.handleCommand(raw, ctx)
             end
             return utf8Sub(reply or "指令执行完毕", 1500)
         end
-        log.error("util_qqbot_cmd", "指令执行异常", cmd, reply)
+        log.error("qqbot_cmd", "指令执行异常", cmd, reply)
         return "❌ 指令执行出错：" .. tostring(reply)
     end
 
@@ -302,4 +322,4 @@ function util_qqbot_cmd.handleCommand(raw, ctx)
     return head .. "\n\n" .. buildHelp()
 end
 
-return util_qqbot_cmd
+return qqbot_cmd

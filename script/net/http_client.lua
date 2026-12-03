@@ -1,5 +1,5 @@
-local util_http = {}
-local util_netled = require "util_netled"
+local http_client = {}
+local network_led = require "network_led"
 
 -- 用于生成 http 请求的 id
 local http_count = 0
@@ -19,21 +19,25 @@ local luat_http_code_desc = {
     [-9] = "HTTP_ERROR_FOTA",
 }
 
---- 日志脱敏: 隐藏 URL 查询串中的 key/token/secret 等值
+--- 日志脱敏: 仅保留协议和主机，凭据可能出现在路径或查询串
 -- @param url 原始 URL
 -- @return string 脱敏后的 URL
-function util_http.maskUrl(url)
+function http_client.maskUrl(url)
     if type(url) ~= "string" then
-        return tostring(url)
+        return "***"
     end
-    return (url:gsub("([?&][^=]+)=[^&]*", "%1=***"))
+    local origin = url:match("^(https?://[^/?#%s]+)")
+    if not origin or origin:find("@", 1, true) then
+        return "***"
+    end
+    return origin .. "/***"
 end
 
 --- 解析渠道响应中的业务错误码
 -- 企业微信/钉钉返回 errcode, 飞书返回 code; HTTP 200 不代表业务成功
 -- @param response 响应体字符串
 -- @return number|nil 业务错误码, 无法解析时返回 nil
-function util_http.errorCode(response)
+function http_client.errorCode(response)
     if type(response) ~= "string" or response == "" then
         return nil
     end
@@ -50,7 +54,7 @@ end
 -- @param url 请求地址
 -- @param headers 请求头
 -- @param body 请求体
-function util_http.fetch(timeout, method, url, headers, body)
+function http_client.fetch(timeout, method, url, headers, body)
     collectgarbage("collect")
 
     timeout = timeout or 1000 * 20
@@ -62,9 +66,9 @@ function util_http.fetch(timeout, method, url, headers, body)
     local id = "http_" .. http_count
     local res_code, res_headers, res_body = -99, {}, ""
 
-    util_netled.blink(50, 50)
+    network_led.blink(50, 50)
 
-    log.debug("util_http.fetch", "开始请求", "id:", id)
+    log.debug("http_client.fetch", "开始请求", "id:", id)
     -- pcall 兜底: 请求异常时计数与 LED 也必须归位, 否则 LED 永久快闪
     local ok, code, r_headers, r_body = pcall(function()
         return http.request(method, url, headers, body, opts).wait()
@@ -72,13 +76,13 @@ function util_http.fetch(timeout, method, url, headers, body)
     if ok then
         res_code, res_headers, res_body = code, r_headers, r_body
     else
-        log.error("util_http.fetch", "请求异常", "id:", id, code)
+        log.error("http_client.fetch", "请求异常", "id:", id)
     end
-    log.debug("util_http.fetch", "请求结束", "id:", id, "code:", res_code, "desc:", luat_http_code_desc[res_code])
+    log.debug("http_client.fetch", "请求结束", "id:", id, "code:", res_code, "desc:", luat_http_code_desc[res_code])
 
     http_running_count = http_running_count - 1
     if http_running_count == 0 then
-        util_netled.blink()
+        network_led.blink()
     end
 
     collectgarbage("collect")
@@ -86,4 +90,4 @@ function util_http.fetch(timeout, method, url, headers, body)
     return res_code, res_headers, res_body
 end
 
-return util_http
+return http_client

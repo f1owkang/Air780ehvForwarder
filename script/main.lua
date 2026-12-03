@@ -36,8 +36,8 @@ log.setLevel(log_level)
 log.info("main", "日志级别", log_level)
 
 -- 关键配置归一化: 旧配置缺字段/误填类型时, 避免任务与定时器中出现 nil/string 比较错误
-util_config = require "util_config"
-util_config.normalize(config)
+config_normalize = require "config_normalize"
+config_normalize.normalize(config)
 
 -- 添加硬狗防止程序卡死
 wdt.init(9000)
@@ -61,33 +61,37 @@ mobile.setAuto(10000, 300000, 8, true, 120000)
 
 -- 初始化 fskv
 log.info("main", "fskv.init", fskv.init())
+runtime_config = require "runtime_config"
+runtime_config.load()
 
 -- 加载模块
-util_log = require "util_log"
-util_webhook = require "util_webhook"
-util_http = require "util_http"
-util_netled = require "util_netled"
-util_mobile = require "util_mobile"
-util_location = require "util_location"
-util_notify = require "util_notify"
-util_call = require "util_call"
-util_forward = require "util_forward"
-util_smscmd = require "util_smscmd"
-util_powerkey = require "util_powerkey"
-util_task = require "util_task"
-util_text = require "util_text"
-util_sms_store = require "util_sms_store"
-util_sms_codec = require "util_sms_codec"
-util_qqbot_text = require "util_qqbot_text"
-util_qqbot_net = require "util_qqbot_net"
-util_qqbot_api = require "util_qqbot_api"
-util_qqbot_view = require "util_qqbot_view"
-util_qqbot_cmd = require "util_qqbot_cmd"
-util_qqbot = require "util_qqbot"
-util_boot = require "util_boot"
+log_redact = require "log_redact"
+webhook_sign = require "webhook_sign"
+http_client = require "http_client"
+pushplus_client = require "pushplus_client"
+tgbot = require "tgbot"
+network_led = require "network_led"
+mobile_service = require "mobile_service"
+cell_location = require "cell_location"
+notify_queue = require "notify_queue"
+voice_call = require "voice_call"
+forward_rules = require "forward_rules"
+sms_cmd = require "sms_cmd"
+power_key = require "power_key"
+task_manager = require "task_manager"
+text_utf8 = require "text_utf8"
+sms_store = require "sms_store"
+sms_codec = require "sms_codec"
+qqbot_text = require "qqbot_text"
+qqbot_net = require "qqbot_net"
+qqbot_api = require "qqbot_api"
+qqbot_view = require "qqbot_view"
+qqbot_cmd = require "qqbot_cmd"
+qqbot = require "qqbot"
+device_boot = require "device_boot"
 
 -- 电源键初始化 (GPIO + 短按/双击/长按事件)
-util_powerkey.init()
+power_key.init()
 
 
 
@@ -108,7 +112,7 @@ if config.ROLE == "SLAVE" then
             return
         end
 
-        log.info("uart", "读取数据", id, len, util_log.sms(data))
+        log.info("uart", "读取数据", id, len, log_redact.sms(data))
         -- 从机, 通过串口发送数据
         uart.write(1, data)
     end)
@@ -126,18 +130,18 @@ sms.setNewSmsCb(function(sender_number, sms_content, m)
         year, tonumber(m.mon) or 0, tonumber(m.day) or 0,
         tonumber(m.hour) or 0, tonumber(m.min) or 0, tonumber(m.sec) or 0)
     sms_content = type(sms_content) == "string" and sms_content or ""
-    sms_content = util_sms_codec.fix(sms_content)
-    log.info("smsCallback", time, util_log.maskNumber(sender_number), util_log.sms(sms_content))
+    sms_content = sms_codec.fix(sms_content)
+    log.info("smsCallback", time, log_redact.maskNumber(sender_number), log_redact.sms(sms_content))
 
     -- 缓存最近短信, 供 Qbot 等交互通道查询
-    util_sms_store.save(sender_number, sms_content, time)
+    sms_store.save(sender_number, sms_content, time)
 
     -- 短信控制 + 转发 (内部处理管理员白名单)
-    util_smscmd.handle(sender_number, sms_content, time)
+    sms_cmd.handle(sender_number, sms_content, time)
 end)
 
--- 联网后的初始化与周期任务由 util_boot 启动
-util_boot.start()
+-- 联网后的初始化与周期任务由 device_boot 启动
+device_boot.start()
 
 sys.taskInit(function()
     if type(config.PIN_CODE) ~= "string" or config.PIN_CODE == "" then
@@ -145,7 +149,7 @@ sys.taskInit(function()
     end
     -- 开机等待短时间仍未联网, 再进行 pin 验证
     if not sys.waitUntil("IP_READY", config.NETWORK_TIMEOUT_SHORT or 10000) then
-        util_mobile.pinVerify(config.PIN_CODE)
+        mobile_service.pinVerify(config.PIN_CODE)
     end
 end)
 
@@ -153,15 +157,15 @@ end)
 -- 上一次自愈未结束时跳过, 避免同名任务被删除后卡在飞行模式
 if type(config.FLYMODE_INTERVAL) == "number" and config.FLYMODE_INTERVAL >= 1000 * 60 then
     sys.timerLoopStart(function()
-        if not util_task.exists("flymode_cycle") then
-            util_task.create("flymode_cycle", function()
-                util_mobile.flymodeCycle()
+        if not task_manager.exists("flymode_cycle") then
+            task_manager.create("flymode_cycle", function()
+                mobile_service.flymodeCycle()
             end)
         end
     end, config.FLYMODE_INTERVAL)
 end
 
--- 通话相关事件统一由 util_call 模块订阅处理
+-- 通话相关事件统一由 voice_call 模块订阅处理
 
 -- 全局任务清理函数
 --- 清理模块时单模块异常不能阻塞设备重启
@@ -179,19 +183,19 @@ function cleanupAllTasks()
     log.info("main", "开始清理所有任务")
 
     -- 清理各模块任务
-    safeCleanup("util_notify", util_notify.cleanup)
-    safeCleanup("util_location", util_location.cleanup)
-    safeCleanup("util_netled", util_netled.cleanup)
-    safeCleanup("util_qqbot", util_qqbot.cleanup)
+    safeCleanup("notify_queue", notify_queue.cleanup)
+    safeCleanup("cell_location", cell_location.cleanup)
+    safeCleanup("network_led", network_led.cleanup)
+    safeCleanup("qqbot", qqbot.cleanup)
 
     -- 清理任务管理器中的所有任务
-    safeCleanup("util_task", util_task.cleanup)
+    safeCleanup("task_manager", task_manager.cleanup)
 
     log.info("main", "所有任务清理完成")
 end
 
 -- 设置调试模式
-util_task.setDebug(false)  -- 可设置为true查看详细日志
+task_manager.setDebug(false)  -- 可设置为true查看详细日志
 
 -- 统一重启协程: 所有重启请求(DEVICE_RESTART 事件)都在协程内完成清理与复位,
 -- 定时器/回调里严禁 sys.wait, 只发事件
@@ -215,14 +219,14 @@ sys.taskInit(function()
     local low_threshold = config.BAT_LOW_MV or 3500  -- 毫伏
     local last_warn = 0
     while true do
-        local mv = util_mobile.getVoltage()
+        local mv = mobile_service.getVoltage()
         if mv and mv > 0 then
             log.info("main", "供电电压", string.format("%.2f V", mv / 1000))
             -- 只在读数处于合理区间(3.0~6.0V)时才判定低电, 异常读数只记录不告警, 防止误报刷屏
             if mv >= 3000 and mv < low_threshold and mcu.ticks() - last_warn > 3600000 then  -- 低电每小时最多告警一次
                 last_warn = mcu.ticks()
                 log.warn("main", "供电电压过低", mv .. "mV < " .. low_threshold .. "mV")
-                util_notify.add("#BAT_LOW 供电电压过低: " .. string.format("%.2f V", mv / 1000)
+                notify_queue.add("#BAT_LOW 供电电压过低: " .. string.format("%.2f V", mv / 1000)
                     .. "（阈值 " .. string.format("%.2f V", low_threshold / 1000) .. "），请检查供电")
             end
         end

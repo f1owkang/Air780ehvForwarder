@@ -1,4 +1,4 @@
-local util_smtp = {}
+local smtp_client = {}
 local libnet = require "libnet"
 
 -- SMTP超时配置(毫秒)
@@ -71,9 +71,9 @@ end
 local function sendCommand(netc, taskName, cmd, timeout, sensitive)
     timeout = timeout or SMTP_TIMEOUT
     local show = (cmd or ""):gsub("\r\n$", "")
-    log.debug("util_smtp", "发送:", sensitive and "[已隐藏]" or show)
+    log.debug("smtp_client", "发送:", sensitive and "[已隐藏]" or show)
     if not libnet.tx(taskName, timeout, netc, cmd) then
-        log.error("util_smtp", "命令发送失败")
+        log.error("smtp_client", "命令发送失败")
         return nil
     end
     return readResponse(netc, taskName, timeout)
@@ -145,34 +145,34 @@ local function smtpSendInternal(rule, msg, taskName)
     -- 校验配置
     if not rule.smtp_server or not rule.smtp_username or not rule.smtp_password
         or not rule.email_from or not rule.email_to then
-        log.error("util_smtp", "SMTP配置不完整")
+        log.error("smtp_client", "SMTP配置不完整")
         return false
     end
 
     local ssl = rule.smtp_ssl ~= false
     local port = rule.smtp_port or (ssl and 465 or 25)
 
-    log.info("util_smtp", "连接SMTP", rule.smtp_server, port, ssl and "SSL" or "明文")
+    log.info("smtp_client", "连接SMTP", rule.smtp_server, port, ssl and "SSL" or "明文")
 
     -- 创建socket (新版固件 socket.create 第一个参数是网络适配器编号, taskName 是第二个参数)
     local netc = socket.create(nil, taskName)
     if not netc then
-        log.error("util_smtp", "创建socket失败")
+        log.error("smtp_client", "创建socket失败")
         return false
     end
 
     -- 配置SSL (参数: netc, 本地端口, 是否UDP, 是否TLS; 显式传 false 防 nil 参数错位)
     local cfg_ok = socket.config(netc, nil, false, ssl)
-    log.info("util_smtp", "socket.config", cfg_ok)
+    log.info("smtp_client", "socket.config", cfg_ok)
     if not cfg_ok then
-        log.error("util_smtp", "socket.config 失败", "SSL", ssl)
+        log.error("smtp_client", "socket.config 失败", "SSL", ssl)
         closeSocket(netc)
         return false
     end
 
     -- 连接服务器
     if not libnet.connect(taskName, SMTP_CONNECT_TIMEOUT, netc, rule.smtp_server, port) then
-        log.error("util_smtp", "连接SMTP服务器失败")
+        log.error("smtp_client", "连接SMTP服务器失败")
         closeSocket(netc)
         return false
     end
@@ -181,7 +181,7 @@ local function smtpSendInternal(rule, msg, taskName)
     local function step(cmd, expected, err_msg, sensitive)
         local resp = sendCommand(netc, taskName, cmd, nil, sensitive)
         if not checkCode(resp, expected) then
-            log.error("util_smtp", err_msg, resp)
+            log.error("smtp_client", err_msg, resp)
             socket.tx(netc, "QUIT\r\n")
             libnet.wait(taskName, 3000, netc)
             closeSocket(netc)
@@ -193,7 +193,7 @@ local function smtpSendInternal(rule, msg, taskName)
     -- 1. 读取服务器问候
     local resp = readResponse(netc, taskName)
     if not checkCode(resp, 220) then
-        log.error("util_smtp", "SMTP问候失败", resp)
+        log.error("smtp_client", "SMTP问候失败", resp)
         closeSocket(netc)
         return false
     end
@@ -227,7 +227,7 @@ local function smtpSendInternal(rule, msg, taskName)
     local email = buildEmail(from_addr, to_addr, "短信转发通知", msg)
     if not step(email .. "\r\n.\r\n", 250, "邮件发送失败") then return false end
 
-    log.info("util_smtp", "邮件发送成功", rule.email_to)
+    log.info("smtp_client", "邮件发送成功", rule.email_to)
 
     -- 10. QUIT
     socket.tx(netc, "QUIT\r\n")
@@ -246,7 +246,7 @@ end
 -- @param rule 转发规则(含SMTP配置)
 -- @param msg 消息内容
 -- @return true成功, false失败
-function util_smtp.send(rule, msg)
+function smtp_client.send(rule, msg)
     smtp_seq = smtp_seq + 1
     local taskName = "smtp_" .. smtp_seq
     local event = "SMTP_DONE_" .. taskName
@@ -254,16 +254,16 @@ function util_smtp.send(rule, msg)
     local task = sysplus.taskInitEx(function()
         local ok, res = pcall(smtpSendInternal, rule, msg, taskName)
         if not ok then
-            log.error("util_smtp", "发送协程异常", res)
+            log.error("smtp_client", "发送协程异常", res)
         end
         -- 通知调用方协程取结果
         sys.publish(event, ok and res == true)
     end, taskName, function(_msg)
         -- 非目标消息(非 socket.EVENT 的事件), 忽略即可, 继续等待
-        log.debug("util_smtp", "非目标消息, 忽略", type(_msg))
+        log.debug("smtp_client", "非目标消息, 忽略", type(_msg))
     end)
     if not task then
-        log.error("util_smtp", "创建发送协程失败")
+        log.error("smtp_client", "创建发送协程失败")
         return false
     end
 
@@ -272,4 +272,4 @@ function util_smtp.send(rule, msg)
     return result == true
 end
 
-return util_smtp
+return smtp_client

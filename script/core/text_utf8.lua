@@ -1,6 +1,6 @@
 -- 通用文本辅助 (纯函数)
 
-local util_text = {}
+local text_utf8 = {}
 
 --- 按字节截断 UTF-8 字符串, 保证不把多字节字符切成两半
 -- 注意: 不能只回退到"字符首字节"就截断——如果该首字节对应的完整字符超出 max_bytes,
@@ -8,7 +8,7 @@ local util_text = {}
 -- @param s 原始字符串
 -- @param max_bytes 最大字节数
 -- @return string 截断后的字符串 (超长时追加 "…")
-function util_text.utf8Sub(s, max_bytes)
+function text_utf8.utf8Sub(s, max_bytes)
     if type(s) ~= "string" then
         return ""
     end
@@ -46,4 +46,4 @@ function util_text.utf8Sub(s, max_bytes)
     return s:sub(1, i) .. "…"
 end
 
-return util_text
+return text_utf8
